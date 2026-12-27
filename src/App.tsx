@@ -533,6 +533,9 @@ export default function App() {
                 (nyawa <Heart className="inline w-3 h-3 fill-[#E67A73] text-[#D15C55] -mt-0.5" /> habis).
               </div>
               <div className="text-[11px] text-[#8E7D6F] pt-0.5">
+                <strong>Catatan:</strong> Setiap papan punya 1 solusi unik. Jika kotak tampak kosong tapi memicu kebuntuan di langkah berikutnya, nyawa berkurang agar kamu tidak terjebak.
+              </div>
+              <div className="text-[11px] text-[#8E7D6F]">
                 Tip HP: <strong>Tahan kotak</strong> sebentar untuk memberi tanda <strong>×</strong> cepat dengan satu jari.
               </div>
             </div>

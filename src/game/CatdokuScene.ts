@@ -217,7 +217,7 @@ export class CatdokuScene {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.88;
+    this.renderer.toneMappingExposure = 0.84;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
@@ -609,7 +609,7 @@ export class CatdokuScene {
     const dead = findDeadEndReason(this.board, this.level.regions);
     if (!dead) return;
     if (dead.type === 'region') {
-      const regName = REGION_PALETTE[dead.index % REGION_PALETTE.length].name;
+      const regName = REGION_PALETTE[dead.index % REGION_PALETTE.length].labelId;
       this.setStatus(`Buntu! Warna ${regName} habis — hapus tanda X`, 'warn', 4.0);
     } else if (dead.type === 'row') {
       this.setStatus(`Buntu! Baris ${dead.index + 1} habis — hapus tanda X`, 'warn', 4.0);
@@ -813,10 +813,49 @@ export class CatdokuScene {
           }
           const dead = findDeadEndReason(simBoard, this.level.regions);
           if (dead?.type === 'region') {
-            const regName = REGION_PALETTE[dead.index % REGION_PALETTE.length].name;
-            this.setStatus(`Bikin warna ${regName} buntu! (-1 ❤️)`, 'warn', 3.4);
+            const regName = REGION_PALETTE[dead.index % REGION_PALETTE.length].labelId;
+            // Bounce the starved region softly so the player sees which color ran out!
+            for (let rr = 0; rr < this.level.size; rr++) {
+              for (let cc = 0; cc < this.level.size; cc++) {
+                if (this.level.regions[rr][cc] === dead.index) {
+                  this.tileEntries[rr][cc].popEnergy = 0.85;
+                }
+              }
+            }
+            this.setStatus(`Warna ${regName} jadi buntu! (-1 ❤️)`, 'warn', 4.0);
           } else {
-            this.setStatus('Posisi ini bikin papan buntu! (-1 ❤️)', 'warn', 3.4);
+            // Find an easier forced 1-open-cell region to point the player toward!
+            const n = this.level.size;
+            const regOpen: CellCoord[][] = Array.from({ length: n }, () => []);
+            const regHasCat = new Array<boolean>(n).fill(false);
+            for (let rr = 0; rr < n; rr++) {
+              for (let cc = 0; cc < n; cc++) {
+                if (rr === r && cc === c) continue;
+                const rg = this.level.regions[rr][cc];
+                if (this.board[rr][cc] === 'cat') regHasCat[rg] = true;
+                else if (this.board[rr][cc] === 'empty' || this.board[rr][cc] === 'paw') {
+                  regOpen[rg].push({ r: rr, c: cc });
+                }
+              }
+            }
+            let forcedReg = -1;
+            let forcedCell: CellCoord | null = null;
+            for (let rg = 0; rg < n; rg++) {
+              if (!regHasCat[rg] && regOpen[rg].length === 1) {
+                forcedReg = rg;
+                forcedCell = regOpen[rg][0];
+                break;
+              }
+            }
+            if (forcedReg !== -1 && forcedCell) {
+              const label = REGION_PALETTE[forcedReg % REGION_PALETTE.length].labelId;
+              const p = this.cellToLocal(forcedCell.r, forcedCell.c);
+              this.tileEntries[forcedCell.r][forcedCell.c].popEnergy = 1;
+              this.vfx.spawnRipple(p.x, this.topSurfaceY, p.z, 0.35, 1.8, 0.8);
+              this.setStatus(`Kurang tepat (-1 ❤️) · Cek warna ${label} dulu!`, 'warn', 4.2);
+            } else {
+              this.setStatus('Bukan posisi solusi (-1 ❤️) · Coba tombol 💡', 'warn', 4.0);
+            }
           }
 
           this.pendingBadCat = { r, c, timer: 0.85 };
