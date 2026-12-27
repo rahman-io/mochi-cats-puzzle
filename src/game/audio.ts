@@ -25,6 +25,13 @@ export class SoundEngine {
     this.ensureContext();
   }
 
+  private bindCleanup(osc: OscillatorNode, gain: GainNode): void {
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
+  }
+
   /** Soft bouncy ceramic drop + warm sparkling chime when placing a cat */
   public playCatPlace(comboIndex = 0): void {
     const ctx = this.ensureContext();
@@ -41,6 +48,7 @@ export class SoundEngine {
     thumpGain.gain.linearRampToValueAtTime(0.16, now + 0.012);
     thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
     thumpOsc.connect(thumpGain).connect(ctx.destination);
+    this.bindCleanup(thumpOsc, thumpGain);
     thumpOsc.start(now);
     thumpOsc.stop(now + 0.16);
 
@@ -55,6 +63,7 @@ export class SoundEngine {
     popGain.gain.linearRampToValueAtTime(0.11, now + 0.04);
     popGain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
     popOsc.connect(popGain).connect(ctx.destination);
+    this.bindCleanup(popOsc, popGain);
     popOsc.start(now + 0.02);
     popOsc.stop(now + 0.36);
 
@@ -67,6 +76,7 @@ export class SoundEngine {
     chimeGain.gain.linearRampToValueAtTime(0.055, now + 0.09);
     chimeGain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
     chimeOsc.connect(chimeGain).connect(ctx.destination);
+    this.bindCleanup(chimeOsc, chimeGain);
     chimeOsc.start(now + 0.065);
     chimeOsc.stop(now + 0.5);
   }
@@ -87,6 +97,7 @@ export class SoundEngine {
     gain.gain.linearRampToValueAtTime(subtle ? 0.032 : 0.075, now + 0.008);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
     osc.connect(gain).connect(ctx.destination);
+    this.bindCleanup(osc, gain);
     osc.start(now);
     osc.stop(now + 0.09);
   }
@@ -106,6 +117,7 @@ export class SoundEngine {
     gain.gain.linearRampToValueAtTime(0.07, now + 0.01);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
     osc.connect(gain).connect(ctx.destination);
+    this.bindCleanup(osc, gain);
     osc.start(now);
     osc.stop(now + 0.12);
   }
@@ -128,6 +140,7 @@ export class SoundEngine {
       gain.gain.linearRampToValueAtTime(0.045, t + 0.015);
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
       osc.connect(gain).connect(ctx.destination);
+      this.bindCleanup(osc, gain);
       osc.start(t);
       osc.stop(t + 0.15);
     });
@@ -150,6 +163,7 @@ export class SoundEngine {
       gain.gain.linearRampToValueAtTime(0.09, t + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
       osc.connect(gain).connect(ctx.destination);
+      this.bindCleanup(osc, gain);
       osc.start(t);
       osc.stop(t + 0.12);
     });
@@ -170,6 +184,7 @@ export class SoundEngine {
     gain.gain.linearRampToValueAtTime(0.07, now + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
     osc.connect(gain).connect(ctx.destination);
+    this.bindCleanup(osc, gain);
     osc.start(now);
     osc.stop(now + 0.56);
   }
@@ -191,6 +206,7 @@ export class SoundEngine {
       gain.gain.linearRampToValueAtTime(0.085 - i * 0.006, t + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.95);
       osc.connect(gain).connect(ctx.destination);
+      this.bindCleanup(osc, gain);
       osc.start(t);
       osc.stop(t + 1.0);
     });

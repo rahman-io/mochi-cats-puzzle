@@ -19,12 +19,12 @@ export interface CatRig {
   baseYaw: number;
   phase: number;
   // Transient animation states
-  dropT: number; // 0..1 when dropping in
+  dropT: number;
   dropActive: boolean;
   hopEnergy: number;
   shakeEnergy: number;
   blinkTimer: number;
-  blinkProgress: number; // 0 open, 1 closed
+  blinkProgress: number;
   earTwitchTimer: number;
   earTwitchAmount: number;
   isConflict: boolean;
@@ -33,361 +33,415 @@ export interface CatRig {
   removeT: number;
 }
 
-// Shared soft glossy glass-bead eye materials (NO nose, NO mouth!)
-let sharedEyeDarkMat: THREE.MeshPhysicalMaterial | null = null;
-let sharedEyeHighlightMat: THREE.MeshBasicMaterial | null = null;
-let sharedBlushMat: THREE.MeshStandardMaterial | null = null;
-let sharedInnerEarMat: THREE.MeshStandardMaterial | null = null;
-let sharedWhiteFurMat: THREE.MeshPhysicalMaterial | null = null;
-let sharedCreamFurMat: THREE.MeshPhysicalMaterial | null = null;
-let sharedCapMat: THREE.MeshPhysicalMaterial | null = null;
+// --- Global Shared Material & Geometry Cache (zero shader bloat & zero VRAM leaks!) ---
+interface SharedCatAssets {
+  // Materials
+  eyeDarkMat: THREE.MeshPhysicalMaterial; // Tiny glass-bead eyes keep clearcoat sparkle!
+  eyeHighlightMat: THREE.MeshBasicMaterial;
+  eyeRimMat: THREE.MeshStandardMaterial;
+  blushMat: THREE.MeshStandardMaterial;
+  innerEarMat: THREE.MeshStandardMaterial;
+  whiteFurMat: THREE.MeshStandardMaterial;
+  creamFurMat: THREE.MeshStandardMaterial;
+  capMat: THREE.MeshStandardMaterial;
+  apricotPatchMat: THREE.MeshStandardMaterial;
+  caramelMat: THREE.MeshStandardMaterial;
+  charcoalMat: THREE.MeshStandardMaterial;
+  slateGreyMat: THREE.MeshStandardMaterial;
+  peachCreamMat: THREE.MeshStandardMaterial;
+  peachAccentMat: THREE.MeshStandardMaterial;
+  matchaTipMat: THREE.MeshStandardMaterial;
+  tabbyMat: THREE.MeshStandardMaterial;
+  tabbyTex: THREE.CanvasTexture;
+  stemMat: THREE.MeshStandardMaterial;
+  leafMat: THREE.MeshStandardMaterial;
+  bowMat: THREE.MeshStandardMaterial;
 
-function ensureSharedMats() {
-  if (sharedEyeDarkMat) return;
-  sharedEyeDarkMat = new THREE.MeshPhysicalMaterial({
-    color: 0x1e1612,
-    roughness: 0.06,
-    metalness: 0.05,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.04,
-  });
-  sharedEyeHighlightMat = new THREE.MeshBasicMaterial({
-    color: 0xffffff,
-  });
-  sharedBlushMat = new THREE.MeshStandardMaterial({
-    color: 0xec8e87,
-    roughness: 0.85,
-    metalness: 0.0,
-    transparent: true,
-    opacity: 0.72,
-  });
-  sharedInnerEarMat = new THREE.MeshStandardMaterial({
-    color: 0xe29d93,
-    roughness: 0.82,
-    metalness: 0.0,
-  });
-  sharedWhiteFurMat = new THREE.MeshPhysicalMaterial({
-    color: 0xf7f1e6,
-    roughness: 0.74,
-    metalness: 0.0,
-    sheen: 0.4,
-    sheenRoughness: 0.68,
-    sheenColor: new THREE.Color(0xfffaf0),
-  });
-  sharedCreamFurMat = new THREE.MeshPhysicalMaterial({
-    color: 0xeadac1,
-    roughness: 0.76,
-    metalness: 0.0,
-    sheen: 0.38,
-    sheenRoughness: 0.72,
-    sheenColor: new THREE.Color(0xfff1dc),
-  });
-  sharedCapMat = new THREE.MeshPhysicalMaterial({
-    color: 0xe9d8bc,
-    roughness: 0.88,
-    metalness: 0.0,
-    sheen: 0.45,
-    sheenRoughness: 0.78,
-    sheenColor: new THREE.Color(0xfff5e4),
-  });
+  // Reusable Primitives (shared across every cat on the board!)
+  sphereHi: THREE.SphereGeometry;
+  sphereMed: THREE.SphereGeometry;
+  sphereLo: THREE.SphereGeometry;
+  earOuterGeo: THREE.ConeGeometry;
+  earInnerGeo: THREE.ConeGeometry;
+  earTipGeo: THREE.SphereGeometry;
+  blushGeo: THREE.SphereGeometry;
+  capsuleArmGeo: THREE.CapsuleGeometry;
+  capsuleStretchPawGeo: THREE.CapsuleGeometry;
+  sleepyEyeTubeGeo: THREE.TubeGeometry;
+  sleepyEyeCapGeo: THREE.SphereGeometry;
+  capCuffGeo: THREE.TorusGeometry;
+  collarGeo: THREE.TorusGeometry;
+  eyeRimGeo: THREE.TorusGeometry;
+  stemGeo: THREE.TubeGeometry;
+  leafGeo: THREE.SphereGeometry;
+  bowLoopGeo: THREE.SphereGeometry;
+  tailGeos: Map<string, THREE.TubeGeometry>;
 }
 
-function makeVelvetMat(hex: number, sheenColor = 0xffffff): THREE.MeshPhysicalMaterial {
-  return new THREE.MeshPhysicalMaterial({
-    color: hex,
-    roughness: 0.74,
-    metalness: 0.0,
-    sheen: 0.38,
-    sheenRoughness: 0.7,
-    sheenColor: new THREE.Color(sheenColor),
-  });
-}
+let sharedAssets: SharedCatAssets | null = null;
 
-/**
- * Generates a subtle procedural fur/tabby stripe texture on canvas for the Ginger cat.
- * Keeps the face completely free of nose or mouth!
- */
-function makeTabbyMat(): THREE.MeshPhysicalMaterial {
+function createTabbyTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
+  c.width = 128;
+  c.height = 128;
   const ctx = c.getContext('2d')!;
   ctx.fillStyle = '#E5A25C';
-  ctx.fillRect(0, 0, 256, 256);
-
-  // Soft warm darker orange stripes
+  ctx.fillRect(0, 0, 128, 128);
   ctx.fillStyle = '#C97C3A';
   for (let i = 0; i < 6; i++) {
-    const x = 18 + i * 42;
+    const x = 9 + i * 21;
     ctx.beginPath();
-    ctx.ellipse(x, 128, 11, 130, 0.08, 0, Math.PI * 2);
+    ctx.ellipse(x, 64, 5.5, 65, 0.08, 0, Math.PI * 2);
     ctx.fill();
   }
-  // Subtle light creamy dapples
   ctx.fillStyle = 'rgba(255, 240, 212, 0.14)';
-  ctx.fillRect(0, 0, 256, 256);
-
+  ctx.fillRect(0, 0, 128, 128);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  return new THREE.MeshPhysicalMaterial({
-    map: tex,
-    roughness: 0.74,
+  return tex;
+}
+
+function makePlushMat(hex: number): THREE.MeshStandardMaterial {
+  return new THREE.MeshStandardMaterial({
+    color: hex,
+    roughness: 0.72,
     metalness: 0.0,
-    sheen: 0.55,
-    sheenRoughness: 0.68,
-    sheenColor: new THREE.Color(0xffe7c4),
+    envMapIntensity: 0.8,
   });
 }
 
-let cachedTabbyMat: THREE.MeshPhysicalMaterial | null = null;
-function getTabbyMat(): THREE.MeshPhysicalMaterial {
-  if (!cachedTabbyMat) cachedTabbyMat = makeTabbyMat();
-  return cachedTabbyMat;
+function ensureSharedAssets(): SharedCatAssets {
+  if (sharedAssets) return sharedAssets;
+
+  const tabbyTex = createTabbyTexture();
+
+  const earOuterGeo = new THREE.ConeGeometry(0.115, 0.19, 12);
+  earOuterGeo.scale(1.0, 1.0, 0.68);
+  const earInnerGeo = new THREE.ConeGeometry(0.068, 0.118, 10);
+  earInnerGeo.scale(1.0, 1.0, 0.35);
+  const blushGeo = new THREE.SphereGeometry(0.036, 8, 6);
+  blushGeo.scale(1.35, 0.72, 0.35);
+
+  const sleepyCurve = new THREE.QuadraticBezierCurve3(
+    new THREE.Vector3(-0.042, -0.008, 0),
+    new THREE.Vector3(0, 0.028, 0.008),
+    new THREE.Vector3(0.042, -0.008, 0),
+  );
+  const stemCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0.01, 0.06, 0),
+    new THREE.Vector3(0, 0.11, 0.005),
+  ]);
+  const leafGeo = new THREE.SphereGeometry(0.055, 8, 6);
+  leafGeo.scale(1.4, 0.35, 0.78);
+  const bowLoopGeo = new THREE.SphereGeometry(0.044, 8, 6);
+  bowLoopGeo.scale(1.25, 0.75, 0.55);
+
+  sharedAssets = {
+    // Only tiny glass-bead eyes use clearcoat (<0.2% pixels, keeps signature sparkling charm!)
+    eyeDarkMat: new THREE.MeshPhysicalMaterial({
+      color: 0x1e1612,
+      roughness: 0.06,
+      metalness: 0.05,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+    }),
+    eyeHighlightMat: new THREE.MeshBasicMaterial({ color: 0xffffff }),
+    eyeRimMat: new THREE.MeshStandardMaterial({ color: 0xd8dadf, roughness: 0.38 }),
+    blushMat: new THREE.MeshStandardMaterial({
+      color: 0xec8e87,
+      roughness: 0.85,
+      transparent: true,
+      opacity: 0.72,
+    }),
+    innerEarMat: makePlushMat(0xe29d93),
+    whiteFurMat: makePlushMat(0xf7f1e6),
+    creamFurMat: makePlushMat(0xeadac1),
+    capMat: makePlushMat(0xe9d8bc),
+    apricotPatchMat: makePlushMat(0xe8bd8f),
+    caramelMat: makePlushMat(0xc9884e),
+    charcoalMat: makePlushMat(0x56504d),
+    slateGreyMat: makePlushMat(0x888b92),
+    peachCreamMat: makePlushMat(0xfbe5d8),
+    peachAccentMat: makePlushMat(0xf2b5a2),
+    matchaTipMat: makePlushMat(0xaec88d),
+    tabbyMat: new THREE.MeshStandardMaterial({
+      map: tabbyTex,
+      roughness: 0.72,
+      metalness: 0.0,
+      envMapIntensity: 0.8,
+    }),
+    tabbyTex,
+    stemMat: makePlushMat(0x6ea05a),
+    leafMat: makePlushMat(0x8cc66e),
+    bowMat: makePlushMat(0xe98c7a),
+
+    // Balanced smooth tessellation (~65% fewer triangles than 24x20 spheres!)
+    sphereHi: new THREE.SphereGeometry(1, 16, 12),
+    sphereMed: new THREE.SphereGeometry(1, 12, 9),
+    sphereLo: new THREE.SphereGeometry(1, 8, 6),
+    earOuterGeo,
+    earInnerGeo,
+    earTipGeo: new THREE.SphereGeometry(0.036, 8, 6),
+    blushGeo,
+    capsuleArmGeo: new THREE.CapsuleGeometry(0.05, 0.11, 5, 8),
+    capsuleStretchPawGeo: new THREE.CapsuleGeometry(0.044, 0.12, 5, 8),
+    sleepyEyeTubeGeo: new THREE.TubeGeometry(sleepyCurve, 10, 0.0115, 6, false),
+    sleepyEyeCapGeo: new THREE.SphereGeometry(0.0115, 6, 6),
+    capCuffGeo: new THREE.TorusGeometry(0.115, 0.028, 7, 16),
+    collarGeo: new THREE.TorusGeometry(0.155, 0.019, 6, 16),
+    eyeRimGeo: new THREE.TorusGeometry(1.02, 0.15, 6, 14),
+    stemGeo: new THREE.TubeGeometry(stemCurve, 6, 0.013, 6, false),
+    leafGeo,
+    bowLoopGeo,
+    tailGeos: new Map(),
+  };
+
+  return sharedAssets;
 }
 
-/** Builds a rounded cute triangle cat ear with soft inner recess */
+export function disposeSharedCatAssets(): void {
+  if (!sharedAssets) return;
+  const a = sharedAssets;
+  a.eyeDarkMat.dispose();
+  a.eyeHighlightMat.dispose();
+  a.eyeRimMat.dispose();
+  a.blushMat.dispose();
+  a.innerEarMat.dispose();
+  a.whiteFurMat.dispose();
+  a.creamFurMat.dispose();
+  a.capMat.dispose();
+  a.apricotPatchMat.dispose();
+  a.caramelMat.dispose();
+  a.charcoalMat.dispose();
+  a.slateGreyMat.dispose();
+  a.peachCreamMat.dispose();
+  a.peachAccentMat.dispose();
+  a.matchaTipMat.dispose();
+  a.tabbyMat.dispose();
+  a.tabbyTex.dispose();
+  a.stemMat.dispose();
+  a.leafMat.dispose();
+  a.bowMat.dispose();
+
+  a.sphereHi.dispose();
+  a.sphereMed.dispose();
+  a.sphereLo.dispose();
+  a.earOuterGeo.dispose();
+  a.earInnerGeo.dispose();
+  a.earTipGeo.dispose();
+  a.blushGeo.dispose();
+  a.capsuleArmGeo.dispose();
+  a.capsuleStretchPawGeo.dispose();
+  a.sleepyEyeTubeGeo.dispose();
+  a.sleepyEyeCapGeo.dispose();
+  a.capCuffGeo.dispose();
+  a.collarGeo.dispose();
+  a.eyeRimGeo.dispose();
+  a.stemGeo.dispose();
+  a.leafGeo.dispose();
+  a.bowLoopGeo.dispose();
+  a.tailGeos.forEach((g) => g.dispose());
+  a.tailGeos.clear();
+  sharedAssets = null;
+}
+
+function getTailTube(key: string, points: THREE.Vector3[], radius: number): THREE.TubeGeometry {
+  const a = ensureSharedAssets();
+  let geo = a.tailGeos.get(key);
+  if (!geo) {
+    const curve = new THREE.CatmullRomCurve3(points);
+    geo = new THREE.TubeGeometry(curve, 10, radius, 6, false);
+    a.tailGeos.set(key, geo);
+  }
+  return geo;
+}
+
 function buildEar(
   outerMat: THREE.Material,
   innerMat: THREE.Material,
   scale = 1,
 ): THREE.Group {
+  const a = ensureSharedAssets();
   const g = new THREE.Group();
+  g.scale.setScalar(scale);
 
-  const outerGeo = new THREE.ConeGeometry(0.115 * scale, 0.19 * scale, 20);
-  outerGeo.scale(1.0, 1.0, 0.68);
-  const outer = new THREE.Mesh(outerGeo, outerMat);
-  outer.position.y = 0.075 * scale;
+  const outer = new THREE.Mesh(a.earOuterGeo, outerMat);
+  outer.position.y = 0.075;
   outer.castShadow = true;
-  outer.receiveShadow = true;
   g.add(outer);
 
-  // Soft rounded ear tip so ears feel plush & toy-like
-  const tip = new THREE.Mesh(new THREE.SphereGeometry(0.036 * scale, 12, 10), outerMat);
-  tip.position.y = 0.15 * scale;
+  const tip = new THREE.Mesh(a.earTipGeo, outerMat);
+  tip.position.y = 0.15;
   tip.scale.set(1.0, 0.8, 0.7);
   g.add(tip);
 
-  const innerGeo = new THREE.ConeGeometry(0.068 * scale, 0.118 * scale, 16);
-  innerGeo.scale(1.0, 1.0, 0.35);
-  const inner = new THREE.Mesh(innerGeo, innerMat);
-  inner.position.set(0, 0.062 * scale, 0.044 * scale);
+  const inner = new THREE.Mesh(a.earInnerGeo, innerMat);
+  inner.position.set(0, 0.062, 0.044);
   g.add(inner);
 
   return g;
 }
 
-/**
- * Builds an oversized glossy glass-bead eye with twin crisp white starlight highlights.
- * Strictly NO nose and NO mouth anywhere on the face!
- */
-function buildGlossyEye(radius = 0.044, rimColor?: number): THREE.Group {
-  ensureSharedMats();
+/** Oversized glossy glass-bead eye with twin crisp white catchlights — NO nose, NO mouth! */
+function buildGlossyEye(radius = 0.044, withRim = false): THREE.Group {
+  const a = ensureSharedAssets();
   const g = new THREE.Group();
 
-  // Optional soft pale halo ring (gives the Grey Tuxedo cat extra innocent sparkle!)
-  if (rimColor !== undefined) {
-    const rim = new THREE.Mesh(
-      new THREE.TorusGeometry(radius * 1.02, radius * 0.15, 10, 20),
-      new THREE.MeshStandardMaterial({ color: rimColor, roughness: 0.35 }),
-    );
+  if (withRim) {
+    const rim = new THREE.Mesh(a.eyeRimGeo, a.eyeRimMat);
+    rim.scale.setScalar(radius);
     rim.position.z = -radius * 0.1;
     g.add(rim);
   }
 
-  const ball = new THREE.Mesh(new THREE.SphereGeometry(radius, 18, 16), sharedEyeDarkMat!);
-  ball.scale.set(1.0, 1.06, 0.72);
+  const ball = new THREE.Mesh(a.sphereMed, a.eyeDarkMat);
+  ball.scale.set(radius, radius * 1.06, radius * 0.72);
   g.add(ball);
 
-  // Big primary starlight highlight
-  const hi1 = new THREE.Mesh(
-    new THREE.SphereGeometry(radius * 0.32, 10, 10),
-    sharedEyeHighlightMat!,
-  );
+  const hi1 = new THREE.Mesh(a.sphereLo, a.eyeHighlightMat);
+  hi1.scale.setScalar(radius * 0.32);
   hi1.position.set(-radius * 0.28, radius * 0.28, radius * 0.62);
   g.add(hi1);
 
-  // Tiny secondary sparkle catchlight
-  const hi2 = new THREE.Mesh(
-    new THREE.SphereGeometry(radius * 0.14, 8, 8),
-    sharedEyeHighlightMat!,
-  );
+  const hi2 = new THREE.Mesh(a.sphereLo, a.eyeHighlightMat);
+  hi2.scale.setScalar(radius * 0.14);
   hi2.position.set(radius * 0.24, -radius * 0.26, radius * 0.66);
   g.add(hi2);
 
   return g;
 }
 
-/** Builds a peaceful closed crescent sleeping eye (^ ^) — zero nose, zero mouth! */
+/** Peaceful closed crescent sleeping eye (^ ^) — zero nose, zero mouth! */
 function buildSleepyCrescentEye(scale = 1): THREE.Group {
-  ensureSharedMats();
+  const a = ensureSharedAssets();
   const g = new THREE.Group();
-  const curve = new THREE.QuadraticBezierCurve3(
-    new THREE.Vector3(-0.042 * scale, -0.008 * scale, 0),
-    new THREE.Vector3(0, 0.028 * scale, 0.008 * scale),
-    new THREE.Vector3(0.042 * scale, -0.008 * scale, 0),
-  );
-  const mesh = new THREE.Mesh(
-    new THREE.TubeGeometry(curve, 14, 0.0115 * scale, 8, false),
-    sharedEyeDarkMat!,
-  );
+  g.scale.setScalar(scale);
+
+  const mesh = new THREE.Mesh(a.sleepyEyeTubeGeo, a.eyeDarkMat);
   g.add(mesh);
 
-  // Rounded end caps
-  const capGeo = new THREE.SphereGeometry(0.0115 * scale, 8, 8);
-  const c1 = new THREE.Mesh(capGeo, sharedEyeDarkMat!);
-  c1.position.set(-0.042 * scale, -0.008 * scale, 0);
-  const c2 = new THREE.Mesh(capGeo, sharedEyeDarkMat!);
-  c2.position.set(0.042 * scale, -0.008 * scale, 0);
+  const c1 = new THREE.Mesh(a.sleepyEyeCapGeo, a.eyeDarkMat);
+  c1.position.set(-0.042, -0.008, 0);
+  const c2 = new THREE.Mesh(a.sleepyEyeCapGeo, a.eyeDarkMat);
+  c2.position.set(0.042, -0.008, 0);
   g.add(c1, c2);
   return g;
 }
 
 function addRosyBlush(parent: THREE.Group, xSpread: number, y: number, z: number, scale = 1) {
-  ensureSharedMats();
-  const geo = new THREE.SphereGeometry(0.036 * scale, 12, 10);
-  geo.scale(1.35, 0.72, 0.35);
-  const left = new THREE.Mesh(geo, sharedBlushMat!);
+  const a = ensureSharedAssets();
+  const left = new THREE.Mesh(a.blushGeo, a.blushMat);
+  left.scale.setScalar(scale);
   left.position.set(-xSpread, y, z);
-  const right = new THREE.Mesh(geo, sharedBlushMat!);
+  const right = new THREE.Mesh(a.blushGeo, a.blushMat);
+  right.scale.setScalar(scale);
   right.position.set(xSpread, y, z);
   parent.add(left, right);
 }
 
 function buildCurvedTail(
+  key: string,
   points: THREE.Vector3[],
   radius: number,
   mat: THREE.Material,
   tipMat?: THREE.Material,
 ): THREE.Group {
+  const a = ensureSharedAssets();
   const g = new THREE.Group();
-  const curve = new THREE.CatmullRomCurve3(points);
-  const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 18, radius, 10, false), mat);
+  const tube = new THREE.Mesh(getTailTube(key, points, radius), mat);
   tube.castShadow = true;
   g.add(tube);
 
   const end = points[points.length - 1];
-  const tip = new THREE.Mesh(
-    new THREE.SphereGeometry(radius * 1.05, 12, 10),
-    tipMat ?? mat,
-  );
+  const tip = new THREE.Mesh(a.sphereLo, tipMat ?? mat);
+  tip.scale.setScalar(radius * 1.05);
   tip.position.copy(end);
-  tip.castShadow = true;
   g.add(tip);
   return g;
 }
 
 function buildPaw(mat: THREE.Material, rx = 0.055, ry = 0.045, rz = 0.068): THREE.Group {
+  const a = ensureSharedAssets();
   const g = new THREE.Group();
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 12), mat);
+  const mesh = new THREE.Mesh(a.sphereLo, mat);
   mesh.scale.set(rx, ry, rz);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
   g.add(mesh);
   return g;
 }
 
-/** Cozy curved night sleeping cap with fluffy pom-pom for the Calico Sleepy Cat */
 function buildSleepingCap(): THREE.Group {
-  ensureSharedMats();
+  const a = ensureSharedAssets();
   const g = new THREE.Group();
 
-  // Soft brim cuff
-  const cuff = new THREE.Mesh(
-    new THREE.TorusGeometry(0.115, 0.028, 12, 24),
-    sharedCapMat!,
-  );
+  const cuff = new THREE.Mesh(a.capCuffGeo, a.capMat);
   cuff.rotation.x = Math.PI / 2 - 0.12;
   cuff.castShadow = true;
   g.add(cuff);
 
-  // Drooping curved cap cone via TubeGeometry with tapering spheres
+  // Smooth drooping cap built with 6 tapering spheres (replaces 13 heavy spheres)
   const curve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(0, 0.0, 0),
     new THREE.Vector3(0.02, 0.12, -0.02),
     new THREE.Vector3(0.09, 0.18, -0.08),
     new THREE.Vector3(0.18, 0.12, -0.13),
   ]);
-  const segs = 12;
+  const segs = 6;
   for (let i = 0; i <= segs; i++) {
     const t = i / segs;
     const p = curve.getPoint(t);
-    const r = THREE.MathUtils.lerp(0.105, 0.026, t);
-    const blob = new THREE.Mesh(new THREE.SphereGeometry(r, 14, 10), sharedCapMat!);
+    const r = THREE.MathUtils.lerp(0.105, 0.032, t);
+    const blob = new THREE.Mesh(a.sphereMed, a.capMat);
+    blob.scale.setScalar(r);
     blob.position.copy(p);
-    blob.castShadow = true;
+    blob.castShadow = i === 0 || i === 3;
     g.add(blob);
   }
 
-  // Fluffy cream pom-pom
-  const pom = new THREE.Mesh(new THREE.SphereGeometry(0.045, 14, 12), sharedWhiteFurMat!);
+  const pom = new THREE.Mesh(a.sphereLo, a.whiteFurMat);
+  pom.scale.setScalar(0.045);
   pom.position.set(0.19, 0.115, -0.14);
-  pom.castShadow = true;
   g.add(pom);
 
   return g;
 }
 
-/** Cute tiny green twin-leaf sprout sitting on top of the Matcha/Biscuit Sprout Cat */
 function buildLeafSprout(): THREE.Group {
+  const a = ensureSharedAssets();
   const g = new THREE.Group();
-  const stemMat = new THREE.MeshStandardMaterial({ color: 0x6ea05a, roughness: 0.7 });
-  const leafMat = new THREE.MeshPhysicalMaterial({
-    color: 0x8cc66e,
-    roughness: 0.55,
-    sheen: 0.4,
-    sheenColor: new THREE.Color(0xcff0b5),
-  });
-
-  const stemCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, 0, 0),
-    new THREE.Vector3(0.01, 0.06, 0),
-    new THREE.Vector3(0, 0.11, 0.005),
-  ]);
-  const stem = new THREE.Mesh(new THREE.TubeGeometry(stemCurve, 8, 0.013, 8, false), stemMat);
+  const stem = new THREE.Mesh(a.stemGeo, a.stemMat);
   g.add(stem);
 
-  const leafGeo = new THREE.SphereGeometry(0.055, 12, 10);
-  leafGeo.scale(1.4, 0.35, 0.78);
-
-  const l1 = new THREE.Mesh(leafGeo, leafMat);
+  const l1 = new THREE.Mesh(a.leafGeo, a.leafMat);
   l1.position.set(-0.058, 0.115, 0.01);
   l1.rotation.z = 0.42;
-  l1.castShadow = true;
 
-  const l2 = new THREE.Mesh(leafGeo, leafMat);
+  const l2 = new THREE.Mesh(a.leafGeo, a.leafMat);
   l2.position.set(0.056, 0.125, -0.005);
   l2.rotation.z = -0.35;
-  l2.castShadow = true;
 
   g.add(l1, l2);
   return g;
 }
 
-/** Sweet pastel ribbon bow collar for the Peach Mochi Cat */
-function buildNeckBow(colorHex = 0xe98f8c): THREE.Group {
+function buildNeckBow(): THREE.Group {
+  const a = ensureSharedAssets();
   const g = new THREE.Group();
-  const mat = new THREE.MeshPhysicalMaterial({
-    color: colorHex,
-    roughness: 0.58,
-    sheen: 0.6,
-    sheenColor: new THREE.Color(0xffe1dc),
-  });
 
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.155, 0.019, 10, 26), mat);
+  const collar = new THREE.Mesh(a.collarGeo, a.bowMat);
   collar.rotation.x = Math.PI / 2;
   g.add(collar);
 
-  const loopGeo = new THREE.SphereGeometry(0.044, 12, 10);
-  loopGeo.scale(1.25, 0.75, 0.55);
-  const left = new THREE.Mesh(loopGeo, mat);
+  const left = new THREE.Mesh(a.bowLoopGeo, a.bowMat);
   left.position.set(-0.048, -0.005, 0.165);
   left.rotation.z = 0.25;
-  const right = new THREE.Mesh(loopGeo, mat);
+  const right = new THREE.Mesh(a.bowLoopGeo, a.bowMat);
   right.position.set(0.048, -0.005, 0.165);
   right.rotation.z = -0.25;
-  const knot = new THREE.Mesh(new THREE.SphereGeometry(0.025, 10, 10), mat);
+  const knot = new THREE.Mesh(a.sphereLo, a.bowMat);
+  knot.scale.setScalar(0.025);
   knot.position.set(0, -0.006, 0.172);
   g.add(left, right, knot);
 
@@ -395,12 +449,12 @@ function buildNeckBow(colorHex = 0xe98f8c): THREE.Group {
 }
 
 /**
- * Builds one of the 6 ultra-cute 3D dumpling cat models.
+ * Builds one of the 6 ultra-cute 3D dumpling cat models using globally pooled assets.
  * STRICT RULE: ONLY eyes + body + ears/paws/tail (+ cozy accessory) — NO nose, NO mouth!
  * Pivot is strictly bottom-center at y = 0.
  */
 export function buildCat(archetype: CatArchetype, phase = 0, baseYaw = 0): CatRig {
-  ensureSharedMats();
+  const a = ensureSharedAssets();
 
   const root = new THREE.Group();
   const squash = new THREE.Group();
@@ -419,157 +473,133 @@ export function buildCat(archetype: CatArchetype, phase = 0, baseYaw = 0): CatRi
   squash.add(body);
   root.add(squash);
 
-  const apricotPatchMat = makeVelvetMat(0xe8bd8f, 0xffeed6);
-  const caramelMat = makeVelvetMat(0xc9884e, 0xf2c99e);
-  const charcoalMat = makeVelvetMat(0x56504d, 0x918b86);
-  const slateGreyMat = makeVelvetMat(0x888b92, 0xc3c6cc);
-  const peachCreamMat = makeVelvetMat(0xfbe5d8, 0xfff5ee);
-  const matchaTipMat = makeVelvetMat(0xaec88d, 0xdeefd0);
-
   if (archetype === 'joy') {
-    // 1. CREAM STANDING JOY CAT — arms raised happily, pear-drop dumpling body, NO nose/mouth!
-    const torso = new THREE.Mesh(
-      new THREE.SphereGeometry(0.215, 24, 20),
-      sharedCreamFurMat!,
-    );
-    torso.scale.set(1.04, 1.12, 0.94);
+    const torso = new THREE.Mesh(a.sphereHi, a.creamFurMat);
+    torso.scale.set(0.215 * 1.04, 0.215 * 1.12, 0.215 * 0.94);
     torso.position.set(0, 0.27, 0);
     torso.castShadow = true;
     torso.receiveShadow = true;
     body.add(torso);
 
-    // Chubby stubby legs sitting flush on y = 0
-    const legGeo = new THREE.SphereGeometry(0.068, 14, 12);
-    legGeo.scale(0.95, 0.82, 1.15);
-    const lLeg = new THREE.Mesh(legGeo, sharedCreamFurMat!);
+    const lLeg = new THREE.Mesh(a.sphereLo, a.creamFurMat);
+    lLeg.scale.set(0.068 * 0.95, 0.068 * 0.82, 0.068 * 1.15);
     lLeg.position.set(-0.088, 0.055, 0.03);
-    lLeg.castShadow = true;
-    const rLeg = new THREE.Mesh(legGeo, sharedCreamFurMat!);
+    const rLeg = new THREE.Mesh(a.sphereLo, a.creamFurMat);
+    rLeg.scale.set(0.068 * 0.95, 0.068 * 0.82, 0.068 * 1.15);
     rLeg.position.set(0.088, 0.055, 0.03);
-    rLeg.castShadow = true;
     body.add(lLeg, rLeg);
 
-    // Raised waving arms
     leftPaw = new THREE.Group();
     leftPaw.position.set(-0.185, 0.31, 0.03);
-    const la = new THREE.Mesh(new THREE.CapsuleGeometry(0.05, 0.11, 8, 12), sharedCreamFurMat!);
+    const la = new THREE.Mesh(a.capsuleArmGeo, a.creamFurMat);
     la.position.set(-0.045, 0.075, 0.01);
     la.rotation.z = 0.62;
     la.castShadow = true;
     leftPaw.add(la);
-    const lPatch = new THREE.Mesh(new THREE.SphereGeometry(0.048, 10, 10), apricotPatchMat);
+    const lPatch = new THREE.Mesh(a.sphereLo, a.apricotPatchMat);
+    lPatch.scale.set(0.048 * 0.9, 0.048, 0.048 * 0.85);
     lPatch.position.set(-0.078, 0.115, 0.012);
-    lPatch.scale.set(0.9, 1.0, 0.85);
     leftPaw.add(lPatch);
 
     rightPaw = new THREE.Group();
     rightPaw.position.set(0.185, 0.31, 0.03);
-    const ra = new THREE.Mesh(new THREE.CapsuleGeometry(0.05, 0.11, 8, 12), sharedCreamFurMat!);
+    const ra = new THREE.Mesh(a.capsuleArmGeo, a.creamFurMat);
     ra.position.set(0.045, 0.075, 0.01);
     ra.rotation.z = -0.62;
     ra.castShadow = true;
     rightPaw.add(ra);
-    const rPatch = new THREE.Mesh(new THREE.SphereGeometry(0.048, 10, 10), apricotPatchMat);
+    const rPatch = new THREE.Mesh(a.sphereLo, a.apricotPatchMat);
+    rPatch.scale.set(0.048 * 0.9, 0.048, 0.048 * 0.85);
     rPatch.position.set(0.078, 0.115, 0.012);
-    rPatch.scale.set(0.9, 1.0, 0.85);
     rightPaw.add(rPatch);
     body.add(leftPaw, rightPaw);
 
-    // Soft oversized dumpling head
     head.position.set(0, 0.49, 0.015);
-    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.215, 24, 20), sharedWhiteFurMat!);
-    skull.scale.set(1.16, 0.96, 1.02);
+    const skull = new THREE.Mesh(a.sphereHi, a.whiteFurMat);
+    skull.scale.set(0.215 * 1.16, 0.215 * 0.96, 0.215 * 1.02);
     skull.castShadow = true;
     skull.receiveShadow = true;
     head.add(skull);
 
-    // Subtle warm biscuit forehead patch
-    const patch = new THREE.Mesh(new THREE.SphereGeometry(0.125, 16, 14), apricotPatchMat);
+    const patch = new THREE.Mesh(a.sphereMed, a.apricotPatchMat);
     patch.position.set(0.015, 0.11, 0.07);
-    patch.scale.set(1.35, 0.72, 0.9);
+    patch.scale.set(0.125 * 1.35, 0.125 * 0.72, 0.125 * 0.9);
     head.add(patch);
 
-    leftEar = buildEar(sharedWhiteFurMat!, sharedInnerEarMat!, 0.96);
+    leftEar = buildEar(a.whiteFurMat, a.innerEarMat, 0.96);
     leftEar.position.set(-0.155, 0.125, 0.0);
     leftEar.rotation.z = 0.28;
-    rightEar = buildEar(apricotPatchMat, sharedInnerEarMat!, 0.96);
+    rightEar = buildEar(a.apricotPatchMat, a.innerEarMat, 0.96);
     rightEar.position.set(0.155, 0.125, 0.0);
     rightEar.rotation.z = -0.28;
     head.add(leftEar, rightEar);
 
-    // ONLY eyes + subtle blush — NO nose, NO mouth!
     leftEye = buildGlossyEye(0.042);
     leftEye.position.set(-0.088, 0.0, 0.198);
     rightEye = buildGlossyEye(0.042);
     rightEye.position.set(0.088, 0.0, 0.198);
     head.add(leftEye, rightEye);
     addRosyBlush(head, 0.138, -0.048, 0.175, 0.95);
-
     body.add(head);
 
     tail = buildCurvedTail(
+      'joy',
       [
         new THREE.Vector3(0, 0.14, -0.15),
         new THREE.Vector3(-0.08, 0.2, -0.25),
         new THREE.Vector3(-0.13, 0.3, -0.22),
       ],
       0.044,
-      sharedCreamFurMat!,
-      apricotPatchMat,
+      a.creamFurMat,
+      a.apricotPatchMat,
     );
     body.add(tail);
   } else if (archetype === 'sleepy') {
-    // 2. CALICO SLEEPY HAT CAT — loafing with sleeping cap & peaceful ^ ^ closed eyes!
     isSleepingEyes = true;
-    const loaf = new THREE.Mesh(new THREE.SphereGeometry(0.24, 24, 20), sharedWhiteFurMat!);
-    loaf.scale.set(1.0, 0.68, 1.32);
+    const loaf = new THREE.Mesh(a.sphereHi, a.whiteFurMat);
+    loaf.scale.set(0.24, 0.24 * 0.68, 0.24 * 1.32);
     loaf.position.set(0, 0.15, -0.04);
     loaf.castShadow = true;
     loaf.receiveShadow = true;
     body.add(loaf);
 
-    // Calico caramel & charcoal saddle patches
-    const p1 = new THREE.Mesh(new THREE.SphereGeometry(0.14, 16, 12), caramelMat);
-    p1.scale.set(0.95, 0.62, 1.1);
+    const p1 = new THREE.Mesh(a.sphereMed, a.caramelMat);
+    p1.scale.set(0.14 * 0.95, 0.14 * 0.62, 0.14 * 1.1);
     p1.position.set(-0.09, 0.22, -0.08);
-    const p2 = new THREE.Mesh(new THREE.SphereGeometry(0.125, 16, 12), charcoalMat);
-    p2.scale.set(0.9, 0.65, 1.0);
+    const p2 = new THREE.Mesh(a.sphereMed, a.charcoalMat);
+    p2.scale.set(0.125 * 0.9, 0.125 * 0.65, 0.125);
     p2.position.set(0.11, 0.2, -0.16);
     body.add(p1, p2);
 
-    // Tucked cozy bean paws flush at y = 0
-    leftPaw = buildPaw(sharedWhiteFurMat!, 0.058, 0.042, 0.082);
+    leftPaw = buildPaw(a.whiteFurMat, 0.058, 0.042, 0.082);
     leftPaw.position.set(-0.095, 0.04, 0.22);
-    rightPaw = buildPaw(sharedWhiteFurMat!, 0.058, 0.042, 0.082);
+    rightPaw = buildPaw(a.whiteFurMat, 0.058, 0.042, 0.082);
     rightPaw.position.set(0.095, 0.04, 0.22);
     body.add(leftPaw, rightPaw);
 
-    // Round calico head
     head.position.set(0, 0.245, 0.19);
-    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.195, 24, 20), sharedWhiteFurMat!);
-    skull.scale.set(1.16, 0.92, 1.02);
+    const skull = new THREE.Mesh(a.sphereHi, a.whiteFurMat);
+    skull.scale.set(0.195 * 1.16, 0.195 * 0.92, 0.195 * 1.02);
     skull.castShadow = true;
     skull.receiveShadow = true;
     head.add(skull);
 
-    // Calico ear patches
-    const hPatchL = new THREE.Mesh(new THREE.SphereGeometry(0.115, 16, 12), charcoalMat);
+    const hPatchL = new THREE.Mesh(a.sphereMed, a.charcoalMat);
     hPatchL.position.set(-0.095, 0.095, 0.01);
-    hPatchL.scale.set(1.0, 0.72, 0.92);
-    const hPatchR = new THREE.Mesh(new THREE.SphereGeometry(0.11, 16, 12), caramelMat);
+    hPatchL.scale.set(0.115, 0.115 * 0.72, 0.115 * 0.92);
+    const hPatchR = new THREE.Mesh(a.sphereMed, a.caramelMat);
     hPatchR.position.set(0.1, 0.09, 0.01);
-    hPatchR.scale.set(0.98, 0.72, 0.9);
+    hPatchR.scale.set(0.11 * 0.98, 0.11 * 0.72, 0.11 * 0.9);
     head.add(hPatchL, hPatchR);
 
-    leftEar = buildEar(charcoalMat, sharedInnerEarMat!, 0.9);
+    leftEar = buildEar(a.charcoalMat, a.innerEarMat, 0.9);
     leftEar.position.set(-0.142, 0.115, -0.01);
     leftEar.rotation.z = 0.34;
-    rightEar = buildEar(caramelMat, sharedInnerEarMat!, 0.9);
+    rightEar = buildEar(a.caramelMat, a.innerEarMat, 0.9);
     rightEar.position.set(0.142, 0.115, -0.01);
     rightEar.rotation.z = -0.34;
     head.add(leftEar, rightEar);
 
-    // Peaceful curved crescent sleeping eyes — NO nose, NO mouth!
     leftEye = buildSleepyCrescentEye(0.98);
     leftEye.position.set(-0.082, 0.01, 0.188);
     rightEye = buildSleepyCrescentEye(0.98);
@@ -577,94 +607,82 @@ export function buildCat(archetype: CatArchetype, phase = 0, baseYaw = 0): CatRi
     head.add(leftEye, rightEye);
     addRosyBlush(head, 0.132, -0.036, 0.168, 0.9);
 
-    // Cozy sleeping cap with pom-pom!
     accessory = buildSleepingCap();
     accessory.position.set(0.015, 0.16, -0.02);
     accessory.rotation.set(-0.18, 0.3, -0.16);
     head.add(accessory);
-
     body.add(head);
 
     tail = buildCurvedTail(
+      'sleepy',
       [
         new THREE.Vector3(0.05, 0.08, -0.32),
         new THREE.Vector3(0.2, 0.075, -0.25),
         new THREE.Vector3(0.25, 0.085, -0.06),
       ],
       0.048,
-      charcoalMat,
-      caramelMat,
+      a.charcoalMat,
+      a.caramelMat,
     );
     body.add(tail);
   } else if (archetype === 'ginger') {
-    // 3. GINGER TABBY POUNCING CAT — playful low stretch, white socks, upright curled tail!
-    const tabbyMat = getTabbyMat();
-    const torso = new THREE.Mesh(new THREE.SphereGeometry(0.195, 24, 20), tabbyMat);
-    torso.scale.set(0.98, 0.82, 1.38);
+    const torso = new THREE.Mesh(a.sphereHi, a.tabbyMat);
+    torso.scale.set(0.195 * 0.98, 0.195 * 0.82, 0.195 * 1.38);
     torso.position.set(0, 0.185, -0.02);
     torso.rotation.x = 0.14;
     torso.castShadow = true;
     torso.receiveShadow = true;
     body.add(torso);
 
-    // White belly chest
-    const chest = new THREE.Mesh(new THREE.SphereGeometry(0.14, 16, 14), sharedWhiteFurMat!);
+    const chest = new THREE.Mesh(a.sphereMed, a.whiteFurMat);
     chest.position.set(0, 0.13, 0.13);
-    chest.scale.set(0.95, 0.72, 0.85);
+    chest.scale.set(0.14 * 0.95, 0.14 * 0.72, 0.14 * 0.85);
     body.add(chest);
 
-    // Hind legs seated slightly higher
-    const hLegGeo = new THREE.SphereGeometry(0.072, 14, 12);
-    hLegGeo.scale(0.88, 1.0, 1.08);
-    const hl = new THREE.Mesh(hLegGeo, tabbyMat);
+    const hl = new THREE.Mesh(a.sphereLo, a.tabbyMat);
+    hl.scale.set(0.072 * 0.88, 0.072, 0.072 * 1.08);
     hl.position.set(-0.11, 0.072, -0.16);
-    hl.castShadow = true;
-    const hr = new THREE.Mesh(hLegGeo, tabbyMat);
+    const hr = new THREE.Mesh(a.sphereLo, a.tabbyMat);
+    hr.scale.set(0.072 * 0.88, 0.072, 0.072 * 1.08);
     hr.position.set(0.11, 0.072, -0.16);
-    hr.castShadow = true;
     body.add(hl, hr);
 
-    // Playfully stretched front paws with white socks
     leftPaw = new THREE.Group();
     leftPaw.position.set(-0.105, 0.055, 0.22);
-    const lp = new THREE.Mesh(new THREE.CapsuleGeometry(0.044, 0.12, 8, 12), tabbyMat);
+    const lp = new THREE.Mesh(a.capsuleStretchPawGeo, a.tabbyMat);
     lp.rotation.x = Math.PI / 2 - 0.15;
-    lp.castShadow = true;
-    const lSock = new THREE.Mesh(new THREE.SphereGeometry(0.048, 12, 10), sharedWhiteFurMat!);
+    const lSock = new THREE.Mesh(a.sphereLo, a.whiteFurMat);
     lSock.position.set(0, -0.01, 0.085);
-    lSock.scale.set(1.05, 0.76, 1.2);
+    lSock.scale.set(0.048 * 1.05, 0.048 * 0.76, 0.048 * 1.2);
     leftPaw.add(lp, lSock);
 
     rightPaw = new THREE.Group();
     rightPaw.position.set(0.105, 0.055, 0.22);
-    const rp = new THREE.Mesh(new THREE.CapsuleGeometry(0.044, 0.12, 8, 12), tabbyMat);
+    const rp = new THREE.Mesh(a.capsuleStretchPawGeo, a.tabbyMat);
     rp.rotation.x = Math.PI / 2 - 0.15;
-    rp.castShadow = true;
-    const rSock = new THREE.Mesh(new THREE.SphereGeometry(0.048, 12, 10), sharedWhiteFurMat!);
+    const rSock = new THREE.Mesh(a.sphereLo, a.whiteFurMat);
     rSock.position.set(0, -0.01, 0.085);
-    rSock.scale.set(1.05, 0.76, 1.2);
+    rSock.scale.set(0.048 * 1.05, 0.048 * 0.76, 0.048 * 1.2);
     rightPaw.add(rp, rSock);
     body.add(leftPaw, rightPaw);
 
-    // Cute tilted ginger head
     head.position.set(0, 0.265, 0.19);
     head.rotation.x = -0.08;
-    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.205, 24, 20), tabbyMat);
-    skull.scale.set(1.16, 0.94, 1.02);
+    const skull = new THREE.Mesh(a.sphereHi, a.tabbyMat);
+    skull.scale.set(0.205 * 1.16, 0.205 * 0.94, 0.205 * 1.02);
     skull.castShadow = true;
     skull.receiveShadow = true;
     head.add(skull);
 
-    // Cream cheek bib (keeps NO nose, NO mouth!)
-    const cheekBib = new THREE.Mesh(new THREE.SphereGeometry(0.13, 16, 12), sharedWhiteFurMat!);
+    const cheekBib = new THREE.Mesh(a.sphereMed, a.whiteFurMat);
     cheekBib.position.set(0, -0.05, 0.115);
-    cheekBib.scale.set(1.15, 0.75, 0.72);
+    cheekBib.scale.set(0.13 * 1.15, 0.13 * 0.75, 0.13 * 0.72);
     head.add(cheekBib);
 
-    leftEar = buildEar(tabbyMat, sharedInnerEarMat!, 0.96);
+    leftEar = buildEar(a.tabbyMat, a.innerEarMat, 0.96);
     leftEar.position.set(-0.15, 0.12, 0.01);
     leftEar.rotation.z = 0.28;
-    rightEar = buildEar(tabbyMat, sharedInnerEarMat!, 0.96);
+    rightEar = buildEar(a.tabbyMat, a.innerEarMat, 0.96);
     rightEar.position.set(0.15, 0.12, 0.01);
     rightEar.rotation.z = -0.28;
     head.add(leftEar, rightEar);
@@ -675,114 +693,108 @@ export function buildCat(archetype: CatArchetype, phase = 0, baseYaw = 0): CatRi
     rightEye.position.set(0.088, 0.012, 0.195);
     head.add(leftEye, rightEye);
     addRosyBlush(head, 0.136, -0.036, 0.174, 0.92);
-
     body.add(head);
 
     tail = buildCurvedTail(
+      'ginger',
       [
         new THREE.Vector3(0, 0.21, -0.26),
         new THREE.Vector3(0.03, 0.34, -0.34),
         new THREE.Vector3(-0.02, 0.48, -0.28),
       ],
       0.044,
-      tabbyMat,
-      sharedWhiteFurMat!,
+      a.tabbyMat,
+      a.whiteFurMat,
     );
     body.add(tail);
   } else if (archetype === 'tuxedo') {
-    // 4. GREY TUXEDO LOAF CAT — super round plump loaf with big glowing innocent bead eyes!
-    const loaf = new THREE.Mesh(new THREE.SphereGeometry(0.245, 24, 20), slateGreyMat);
-    loaf.scale.set(1.06, 0.76, 1.24);
+    const loaf = new THREE.Mesh(a.sphereHi, a.slateGreyMat);
+    loaf.scale.set(0.245 * 1.06, 0.245 * 0.76, 0.245 * 1.24);
     loaf.position.set(0, 0.17, -0.02);
     loaf.castShadow = true;
     loaf.receiveShadow = true;
     body.add(loaf);
 
-    // White tuxedo belly bib
-    const bib = new THREE.Mesh(new THREE.SphereGeometry(0.155, 16, 14), sharedWhiteFurMat!);
+    const bib = new THREE.Mesh(a.sphereMed, a.whiteFurMat);
     bib.position.set(0, 0.11, 0.18);
-    bib.scale.set(0.95, 0.78, 0.8);
+    bib.scale.set(0.155 * 0.95, 0.155 * 0.78, 0.155 * 0.8);
     body.add(bib);
 
-    leftPaw = buildPaw(sharedWhiteFurMat!, 0.06, 0.045, 0.078);
+    leftPaw = buildPaw(a.whiteFurMat, 0.06, 0.045, 0.078);
     leftPaw.position.set(-0.098, 0.042, 0.24);
-    rightPaw = buildPaw(sharedWhiteFurMat!, 0.06, 0.045, 0.078);
+    rightPaw = buildPaw(a.whiteFurMat, 0.06, 0.045, 0.078);
     rightPaw.position.set(0.098, 0.042, 0.24);
     body.add(leftPaw, rightPaw);
 
     head.position.set(0, 0.28, 0.16);
-    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.215, 24, 20), slateGreyMat);
-    skull.scale.set(1.16, 0.96, 1.0);
+    const skull = new THREE.Mesh(a.sphereHi, a.slateGreyMat);
+    skull.scale.set(0.215 * 1.16, 0.215 * 0.96, 0.215);
     skull.castShadow = true;
     skull.receiveShadow = true;
     head.add(skull);
 
-    // Soft white lower face triangle marking (STILL ZERO NOSE, ZERO MOUTH!)
-    const whiteMask = new THREE.Mesh(new THREE.SphereGeometry(0.135, 18, 14), sharedWhiteFurMat!);
+    const whiteMask = new THREE.Mesh(a.sphereMed, a.whiteFurMat);
     whiteMask.position.set(0, -0.045, 0.125);
-    whiteMask.scale.set(1.08, 0.78, 0.78);
+    whiteMask.scale.set(0.135 * 1.08, 0.135 * 0.78, 0.135 * 0.78);
     head.add(whiteMask);
 
-    leftEar = buildEar(slateGreyMat, sharedInnerEarMat!, 0.95);
+    leftEar = buildEar(a.slateGreyMat, a.innerEarMat, 0.95);
     leftEar.position.set(-0.155, 0.13, 0.0);
     leftEar.rotation.z = 0.24;
-    rightEar = buildEar(slateGreyMat, sharedInnerEarMat!, 0.95);
+    rightEar = buildEar(a.slateGreyMat, a.innerEarMat, 0.95);
     rightEar.position.set(0.155, 0.13, 0.0);
     rightEar.rotation.z = -0.24;
     head.add(leftEar, rightEar);
 
-    // Extra big innocent glossy eyes with soft cream rim
-    leftEye = buildGlossyEye(0.049, 0xd8dadf);
+    leftEye = buildGlossyEye(0.049, true);
     leftEye.position.set(-0.09, 0.014, 0.2);
-    rightEye = buildGlossyEye(0.049, 0xd8dadf);
+    rightEye = buildGlossyEye(0.049, true);
     rightEye.position.set(0.09, 0.014, 0.2);
     head.add(leftEye, rightEye);
     addRosyBlush(head, 0.145, -0.04, 0.18, 0.95);
-
     body.add(head);
 
     tail = buildCurvedTail(
+      'tuxedo',
       [
         new THREE.Vector3(0, 0.14, -0.28),
         new THREE.Vector3(-0.06, 0.26, -0.34),
         new THREE.Vector3(-0.02, 0.39, -0.28),
       ],
       0.046,
-      slateGreyMat,
-      sharedWhiteFurMat!,
+      a.slateGreyMat,
+      a.whiteFurMat,
     );
     body.add(tail);
   } else if (archetype === 'mochi') {
-    // 5. PEACH MOCHI SITTING CAT — chubby pear mochi body with sweet coral neck ribbon bow!
-    const torso = new THREE.Mesh(new THREE.SphereGeometry(0.225, 24, 20), peachCreamMat);
-    torso.scale.set(1.06, 0.96, 1.0);
+    const torso = new THREE.Mesh(a.sphereHi, a.peachCreamMat);
+    torso.scale.set(0.225 * 1.06, 0.225 * 0.96, 0.225);
     torso.position.set(0, 0.2, 0);
     torso.castShadow = true;
     torso.receiveShadow = true;
     body.add(torso);
 
-    leftPaw = buildPaw(sharedWhiteFurMat!, 0.056, 0.044, 0.072);
+    leftPaw = buildPaw(a.whiteFurMat, 0.056, 0.044, 0.072);
     leftPaw.position.set(-0.092, 0.04, 0.18);
-    rightPaw = buildPaw(sharedWhiteFurMat!, 0.056, 0.044, 0.072);
+    rightPaw = buildPaw(a.whiteFurMat, 0.056, 0.044, 0.072);
     rightPaw.position.set(0.092, 0.04, 0.18);
     body.add(leftPaw, rightPaw);
 
-    accessory = buildNeckBow(0xe98c7a);
+    accessory = buildNeckBow();
     accessory.position.set(0, 0.325, 0.02);
     body.add(accessory);
 
     head.position.set(0, 0.455, 0.015);
-    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.215, 24, 20), sharedWhiteFurMat!);
-    skull.scale.set(1.18, 0.94, 1.02);
+    const skull = new THREE.Mesh(a.sphereHi, a.whiteFurMat);
+    skull.scale.set(0.215 * 1.18, 0.215 * 0.94, 0.215 * 1.02);
     skull.castShadow = true;
     skull.receiveShadow = true;
     head.add(skull);
 
-    // Peach top-cap ear accent
-    leftEar = buildEar(peachCreamMat, sharedInnerEarMat!, 0.98);
+    leftEar = buildEar(a.peachCreamMat, a.innerEarMat, 0.98);
     leftEar.position.set(-0.155, 0.12, 0.0);
     leftEar.rotation.z = 0.28;
-    rightEar = buildEar(makeVelvetMat(0xf2b5a2, 0xffe6dc), sharedInnerEarMat!, 0.98);
+    rightEar = buildEar(a.peachAccentMat, a.innerEarMat, 0.98);
     rightEar.position.set(0.155, 0.12, 0.0);
     rightEar.rotation.z = -0.28;
     head.add(leftEar, rightEar);
@@ -793,46 +805,45 @@ export function buildCat(archetype: CatArchetype, phase = 0, baseYaw = 0): CatRi
     rightEye.position.set(0.088, 0.006, 0.2);
     head.add(leftEye, rightEye);
     addRosyBlush(head, 0.142, -0.042, 0.178, 1.02);
-
     body.add(head);
 
     tail = buildCurvedTail(
+      'mochi',
       [
         new THREE.Vector3(0, 0.12, -0.2),
         new THREE.Vector3(0.09, 0.18, -0.28),
         new THREE.Vector3(0.14, 0.29, -0.24),
       ],
       0.044,
-      peachCreamMat,
-      makeVelvetMat(0xf2b5a2, 0xffe6dc),
+      a.peachCreamMat,
+      a.peachAccentMat,
     );
     body.add(tail);
   } else {
-    // 6. MATCHA SPROUT DUMPLING CAT — plump cream dumpling with tiny swaying twin green leaf sprout!
-    const torso = new THREE.Mesh(new THREE.SphereGeometry(0.23, 24, 20), sharedCreamFurMat!);
-    torso.scale.set(1.1, 0.9, 1.06);
+    const torso = new THREE.Mesh(a.sphereHi, a.creamFurMat);
+    torso.scale.set(0.23 * 1.1, 0.23 * 0.9, 0.23 * 1.06);
     torso.position.set(0, 0.19, 0);
     torso.castShadow = true;
     torso.receiveShadow = true;
     body.add(torso);
 
-    leftPaw = buildPaw(sharedWhiteFurMat!, 0.058, 0.042, 0.072);
+    leftPaw = buildPaw(a.whiteFurMat, 0.058, 0.042, 0.072);
     leftPaw.position.set(-0.098, 0.04, 0.185);
-    rightPaw = buildPaw(sharedWhiteFurMat!, 0.058, 0.042, 0.072);
+    rightPaw = buildPaw(a.whiteFurMat, 0.058, 0.042, 0.072);
     rightPaw.position.set(0.098, 0.04, 0.185);
     body.add(leftPaw, rightPaw);
 
     head.position.set(0, 0.43, 0.02);
-    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.21, 24, 20), sharedWhiteFurMat!);
-    skull.scale.set(1.16, 0.95, 1.02);
+    const skull = new THREE.Mesh(a.sphereHi, a.whiteFurMat);
+    skull.scale.set(0.21 * 1.16, 0.21 * 0.95, 0.21 * 1.02);
     skull.castShadow = true;
     skull.receiveShadow = true;
     head.add(skull);
 
-    leftEar = buildEar(matchaTipMat, sharedInnerEarMat!, 0.95);
+    leftEar = buildEar(a.matchaTipMat, a.innerEarMat, 0.95);
     leftEar.position.set(-0.15, 0.125, 0.0);
     leftEar.rotation.z = 0.27;
-    rightEar = buildEar(matchaTipMat, sharedInnerEarMat!, 0.95);
+    rightEar = buildEar(a.matchaTipMat, a.innerEarMat, 0.95);
     rightEar.position.set(0.15, 0.125, 0.0);
     rightEar.rotation.z = -0.27;
     head.add(leftEar, rightEar);
@@ -847,18 +858,18 @@ export function buildCat(archetype: CatArchetype, phase = 0, baseYaw = 0): CatRi
     accessory = buildLeafSprout();
     accessory.position.set(0, 0.185, 0.01);
     head.add(accessory);
-
     body.add(head);
 
     tail = buildCurvedTail(
+      'sprout',
       [
         new THREE.Vector3(0, 0.12, -0.21),
         new THREE.Vector3(-0.08, 0.2, -0.29),
         new THREE.Vector3(-0.04, 0.31, -0.26),
       ],
       0.046,
-      sharedCreamFurMat!,
-      matchaTipMat,
+      a.creamFurMat,
+      a.matchaTipMat,
     );
     body.add(tail);
   }
@@ -900,56 +911,57 @@ export function buildCat(archetype: CatArchetype, phase = 0, baseYaw = 0): CatRi
 /**
  * Updates a cat's cozy living idle motion, squash-and-stretch landing, blinking,
  * ear twitches, tail wag, celebration hops, and surprised conflict shake.
+ * Returns true if energetic motion requires 60fps pacing (and shadow updates on large displacement).
  */
-export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDance = false): void {
+export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDance = false): boolean {
   const t = elapsed + rig.phase;
 
-  // 1. Removal shrink-out
   if (rig.removed) {
     rig.removeT = Math.min(1, rig.removeT + dt * 6.5);
     const s = Math.max(0.001, 1 - rig.removeT * rig.removeT);
-    rig.squash.scale.set(s * (1 + rig.removeT * 0.2), s * (1 - rig.removeT * 0.25), s * (1 + rig.removeT * 0.2));
+    rig.squash.scale.set(
+      s * (1 + rig.removeT * 0.2),
+      s * (1 - rig.removeT * 0.25),
+      s * (1 + rig.removeT * 0.2),
+    );
     rig.squash.position.y = rig.removeT * 0.25;
-    return;
+    return true;
   }
 
-  // 2. Drop-in squash-and-stretch choreography (mirrors the reference video's bouncy drop!)
+  let energetic = victoryDance;
   let dropY = 0;
   let sx = 1;
   let sy = 1;
   let sz = 1;
 
   if (rig.dropActive) {
+    energetic = true;
     rig.dropT = Math.min(1, rig.dropT + dt * 2.15);
     if (rig.dropT < 0) {
       rig.squash.visible = false;
-      return;
+      return true;
     }
     rig.squash.visible = true;
     const p = rig.dropT;
     if (p < 0.36) {
-      // Falling swiftly with playful vertical stretch
       const f = p / 0.36;
       const eased = f * f;
-      dropY = THREE.MathUtils.lerp(2.4, 0, eased);
+      dropY = 2.4 * (1 - eased);
       sy = 1 + (1 - f * 0.35) * 0.26;
       sx = sz = 1 / Math.sqrt(sy);
     } else if (p < 0.56) {
-      // Impact squash! Flat mochi pancake rebound
       const f = (p - 0.36) / 0.2;
       const squashWave = Math.sin(f * Math.PI);
       sy = 1 - squashWave * 0.34;
       sx = sz = 1 + squashWave * 0.22;
       dropY = 0;
     } else if (p < 0.8) {
-      // Cute secondary bounce up!
       const f = (p - 0.56) / 0.24;
       const bounce = Math.sin(f * Math.PI);
       dropY = bounce * 0.22;
       sy = 1 + bounce * 0.14;
       sx = sz = 1 - bounce * 0.06;
     } else {
-      // Gentle settle
       const f = (p - 0.8) / 0.2;
       const settle = Math.sin(f * Math.PI) * (1 - f);
       sy = 1 - settle * 0.08;
@@ -958,8 +970,8 @@ export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDa
     }
   }
 
-  // 3. Petting / celebration hop impulse
   if (rig.hopEnergy > 0.001) {
+    energetic = true;
     rig.hopEnergy = Math.max(0, rig.hopEnergy - dt * 2.4);
     const hopArc = Math.sin(rig.hopEnergy * Math.PI);
     dropY += hopArc * 0.28;
@@ -968,7 +980,6 @@ export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDa
     sz *= 1 - hopArc * 0.05;
   }
 
-  // 4. Victory joyful bounce wave
   if (victoryDance) {
     const wave = Math.max(0, Math.sin(t * 6.2));
     dropY += wave * 0.24;
@@ -977,16 +988,15 @@ export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDa
     sz *= 1.02 - wave * 0.04;
   }
 
-  // 5. Continuous cozy breathing (subtle chest expansion so the board feels alive!)
   const breath = Math.sin(t * 2.5);
   sy *= 1 + breath * 0.026;
   sx *= 1 - breath * 0.015;
   sz *= 1 - breath * 0.015;
 
-  // 6. Gentle conflict shake (surprised little wiggle!)
   let shakeX = 0;
   let shakeRot = 0;
   if (rig.shakeEnergy > 0.001 || rig.isConflict) {
+    energetic = true;
     rig.shakeEnergy = Math.max(0, rig.shakeEnergy - dt * 2.2);
     const amp = rig.isConflict ? Math.max(0.35, rig.shakeEnergy) : rig.shakeEnergy;
     shakeX = Math.sin(elapsed * 26 + rig.phase) * 0.032 * amp;
@@ -998,23 +1008,19 @@ export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDa
   rig.body.rotation.z = Math.sin(t * 1.4) * 0.035 + shakeRot;
   rig.body.rotation.x = Math.cos(t * 1.1) * 0.025;
 
-  // Subtle adorable head sway & tilt
   rig.head.rotation.z = Math.sin(t * 1.85) * 0.065;
   rig.head.rotation.y = Math.sin(t * 0.9) * 0.1;
   rig.head.rotation.x = Math.sin(t * 2.5) * 0.03;
 
-  // Happy tail wagging
   rig.tail.rotation.y = Math.sin(t * 3.4) * 0.24;
   rig.tail.rotation.x = Math.cos(t * 2.7) * 0.08;
 
-  // Waving paws for Joy cat & cozy wiggle for others
   if (rig.archetype === 'joy') {
     const wave = Math.sin(t * 4.2) * 0.18;
     rig.leftPaw.rotation.z = wave;
     rig.rightPaw.rotation.z = -wave;
   }
 
-  // Accessory gentle sway (sleeping cap bob / green leaf sprout jiggle!)
   if (rig.accessory) {
     if (rig.archetype === 'sprout') {
       rig.accessory.rotation.z = Math.sin(t * 3.8) * 0.11;
@@ -1024,7 +1030,6 @@ export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDa
     }
   }
 
-  // Ear twitching
   rig.earTwitchTimer -= dt;
   if (rig.earTwitchTimer <= 0) {
     rig.earTwitchTimer = 2.6 + Math.random() * 4.2;
@@ -1040,7 +1045,6 @@ export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDa
     rig.rightEar.rotation.z = -baseTilt - Math.sin(t * 1.5) * 0.025;
   }
 
-  // Natural glossy eye blinking!
   if (!rig.isSleepingEyes) {
     rig.blinkTimer -= dt;
     if (rig.blinkTimer <= 0 && rig.blinkProgress === 0) {
@@ -1053,8 +1057,11 @@ export function updateCatRig(rig: CatRig, dt: number, elapsed: number, victoryDa
         rig.blinkTimer = 2.2 + Math.random() * 3.8;
       }
     }
-    const eyeScaleY = rig.blinkProgress > 0 ? Math.max(0.08, Math.abs(Math.cos(rig.blinkProgress * Math.PI))) : 1;
+    const eyeScaleY =
+      rig.blinkProgress > 0 ? Math.max(0.08, Math.abs(Math.cos(rig.blinkProgress * Math.PI))) : 1;
     rig.leftEye.scale.y = eyeScaleY;
     rig.rightEye.scale.y = eyeScaleY;
   }
+
+  return energetic;
 }

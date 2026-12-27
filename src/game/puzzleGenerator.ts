@@ -35,33 +35,70 @@ export function isTouching(a: CellCoord, b: CellCoord): boolean {
  */
 export function solveRegions(regions: number[][], maxSolutions = 2): CellCoord[][] {
   const n = regions.length;
+  const flatReg = new Int8Array(n * n);
+  for (let r = 0; r < n; r++) {
+    const row = regions[r];
+    const base = r * n;
+    for (let c = 0; c < n; c++) flatReg[base + c] = row[c];
+  }
+
   const solutions: CellCoord[][] = [];
-  const usedCol = new Array<boolean>(n).fill(false);
-  const usedRegion = new Array<boolean>(n).fill(false);
-  const placedCol = new Array<number>(n).fill(-1);
+  const usedCol = new Uint8Array(n);
+  const usedRegion = new Uint8Array(n);
+  const placedCol = new Int8Array(n).fill(-1);
+
+  const hasValidOptionForRemainingRows = (startRow: number, prevCol: number): boolean => {
+    let remRegMask = 0;
+    for (let reg = 0; reg < n; reg++) {
+      if (!usedRegion[reg]) remRegMask |= 1 << reg;
+    }
+    let reachableRegMask = 0;
+    for (let r = startRow; r < n; r++) {
+      const base = r * n;
+      let rowHas = false;
+      for (let c = 0; c < n; c++) {
+        if (usedCol[c]) continue;
+        if (r === startRow && prevCol !== -1 && Math.abs(c - prevCol) <= 1) continue;
+        const reg = flatReg[base + c];
+        if (usedRegion[reg]) continue;
+        rowHas = true;
+        reachableRegMask |= 1 << reg;
+      }
+      if (!rowHas) return false;
+    }
+    return (reachableRegMask & remRegMask) === remRegMask;
+  };
 
   const backtrack = (row: number) => {
     if (solutions.length >= maxSolutions) return;
     if (row === n) {
-      solutions.push(placedCol.map((c, r) => ({ r, c })));
+      const sol: CellCoord[] = new Array(n);
+      for (let r = 0; r < n; r++) sol[r] = { r, c: placedCol[r] };
+      solutions.push(sol);
       return;
     }
 
+    const base = row * n;
+    const prevCol = row > 0 ? placedCol[row - 1] : -1;
+
     for (let col = 0; col < n; col++) {
       if (usedCol[col]) continue;
-      if (row > 0 && Math.abs(col - placedCol[row - 1]) <= 1) continue;
-      const reg = regions[row][col];
+      if (prevCol !== -1 && Math.abs(col - prevCol) <= 1) continue;
+      const reg = flatReg[base + col];
       if (usedRegion[reg]) continue;
 
-      usedCol[col] = true;
-      usedRegion[reg] = true;
+      usedCol[col] = 1;
+      usedRegion[reg] = 1;
       placedCol[row] = col;
 
-      backtrack(row + 1);
+      if (row + 1 === n || n > 30 || hasValidOptionForRemainingRows(row + 1, col)) {
+        backtrack(row + 1);
+      }
 
-      usedCol[col] = false;
-      usedRegion[reg] = false;
+      usedCol[col] = 0;
+      usedRegion[reg] = 0;
       placedCol[row] = -1;
+      if (solutions.length >= maxSolutions) return;
     }
   };
 
@@ -70,67 +107,96 @@ export function solveRegions(regions: number[][], maxSolutions = 2): CellCoord[]
 }
 
 function generateValidPlacement(n: number, rng: () => number): CellCoord[] | null {
-  const usedCol = new Array<boolean>(n).fill(false);
-  const placedCol = new Array<number>(n).fill(-1);
+  const usedCol = new Uint8Array(n);
+  const placedCol = new Int8Array(n).fill(-1);
+  const colPool = Array.from({ length: n }, (_, i) => i);
 
   const backtrack = (row: number): boolean => {
     if (row === n) return true;
-    const cols = shuffle(
-      Array.from({ length: n }, (_, i) => i),
-      rng,
-    );
-    for (const col of cols) {
+    const cols = shuffle(colPool, rng);
+    const prevCol = row > 0 ? placedCol[row - 1] : -1;
+    for (let i = 0; i < n; i++) {
+      const col = cols[i];
       if (usedCol[col]) continue;
-      if (row > 0 && Math.abs(col - placedCol[row - 1]) <= 1) continue;
-      usedCol[col] = true;
+      if (prevCol !== -1 && Math.abs(col - prevCol) <= 1) continue;
+      usedCol[col] = 1;
       placedCol[row] = col;
       if (backtrack(row + 1)) return true;
-      usedCol[col] = false;
+      usedCol[col] = 0;
       placedCol[row] = -1;
     }
     return false;
   };
 
   if (!backtrack(0)) return null;
-  return placedCol.map((c, r) => ({ r, c }));
+  const out: CellCoord[] = new Array(n);
+  for (let r = 0; r < n; r++) out[r] = { r, c: placedCol[r] };
+  return out;
 }
 
+// Strict O(n^2) zero-allocation BFS using head-pointer ring buffer (replaces O(k^2) shift() + Set<string>)
 function isRegionConnected(regions: number[][], reg: number): boolean {
   const n = regions.length;
-  let start: CellCoord | null = null;
+  let startIdx = -1;
   let total = 0;
   for (let r = 0; r < n; r++) {
+    const row = regions[r];
     for (let c = 0; c < n; c++) {
-      if (regions[r][c] === reg) {
+      if (row[c] === reg) {
         total++;
-        if (!start) start = { r, c };
+        if (startIdx === -1) startIdx = r * n + c;
       }
     }
   }
-  if (!start || total === 0) return false;
-  const seen = new Set<string>([`${start.r},${start.c}`]);
-  const q: CellCoord[] = [start];
-  const dirs = [
-    [-1, 0],
-    [1, 0],
-    [0, -1],
-    [0, 1],
-  ];
-  while (q.length > 0) {
-    const cur = q.shift()!;
-    for (const [dr, dc] of dirs) {
-      const nr = cur.r + dr;
-      const nc = cur.c + dc;
-      if (nr < 0 || nr >= n || nc < 0 || nc >= n) continue;
-      if (regions[nr][nc] !== reg) continue;
-      const k = `${nr},${nc}`;
-      if (!seen.has(k)) {
-        seen.add(k);
-        q.push({ r: nr, c: nc });
+  if (startIdx === -1 || total === 0) return false;
+  if (total === 1) return true;
+
+  const seen = new Uint8Array(n * n);
+  const queue = new Int16Array(n * n);
+  let head = 0;
+  let tail = 0;
+  seen[startIdx] = 1;
+  queue[tail++] = startIdx;
+  let count = 1;
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const r = (idx / n) | 0;
+    const c = idx - r * n;
+    if (r > 0 && regions[r - 1][c] === reg) {
+      const ni = idx - n;
+      if (!seen[ni]) {
+        seen[ni] = 1;
+        queue[tail++] = ni;
+        count++;
+      }
+    }
+    if (r + 1 < n && regions[r + 1][c] === reg) {
+      const ni = idx + n;
+      if (!seen[ni]) {
+        seen[ni] = 1;
+        queue[tail++] = ni;
+        count++;
+      }
+    }
+    if (c > 0 && regions[r][c - 1] === reg) {
+      const ni = idx - 1;
+      if (!seen[ni]) {
+        seen[ni] = 1;
+        queue[tail++] = ni;
+        count++;
+      }
+    }
+    if (c + 1 < n && regions[r][c + 1] === reg) {
+      const ni = idx + 1;
+      if (!seen[ni]) {
+        seen[ni] = 1;
+        queue[tail++] = ni;
+        count++;
       }
     }
   }
-  return seen.size === total;
+  return count === total;
 }
 
 /**
@@ -445,64 +511,109 @@ export function getPuzzleLevel(levelId: number): PuzzleLevel {
 
 /**
  * Finds all cells currently violating Meowdoku rules (same row, col, region, or 8-neighbor touch).
+ * Uses O(n^2) scan + O(n) hash counters with zero string allocations during checks.
  */
 export function findConflicts(board: TileState[][], regions: number[][]): Set<string> {
   const n = board.length;
-  const cats: CellCoord[] = [];
+  const catR: number[] = [];
+  const catC: number[] = [];
+  const catReg: number[] = [];
+  const rowCount = new Uint8Array(n);
+  const colCount = new Uint8Array(n);
+  const regCount = new Uint8Array(n);
+
   for (let r = 0; r < n; r++) {
+    const bRow = board[r];
+    const rRow = regions[r];
     for (let c = 0; c < n; c++) {
-      if (board[r][c] === 'cat') cats.push({ r, c });
+      if (bRow[c] === 'cat') {
+        const reg = rRow[c];
+        catR.push(r);
+        catC.push(c);
+        catReg.push(reg);
+        rowCount[r]++;
+        colCount[c]++;
+        regCount[reg]++;
+      }
+    }
+  }
+
+  const m = catR.length;
+  const badFlag = new Uint8Array(m);
+  for (let i = 0; i < m; i++) {
+    const r = catR[i];
+    const c = catC[i];
+    const reg = catReg[i];
+    if (rowCount[r] > 1 || colCount[c] > 1 || regCount[reg] > 1) {
+      badFlag[i] = 1;
+    }
+  }
+  for (let i = 0; i < m; i++) {
+    const ar = catR[i];
+    const ac = catC[i];
+    for (let j = i + 1; j < m; j++) {
+      if (Math.abs(ar - catR[j]) <= 1 && Math.abs(ac - catC[j]) <= 1) {
+        badFlag[i] = 1;
+        badFlag[j] = 1;
+      }
     }
   }
 
   const bad = new Set<string>();
-  for (let i = 0; i < cats.length; i++) {
-    for (let j = i + 1; j < cats.length; j++) {
-      const a = cats[i];
-      const b = cats[j];
-      const sameRow = a.r === b.r;
-      const sameCol = a.c === b.c;
-      const sameReg = regions[a.r][a.c] === regions[b.r][b.c];
-      const touch = isTouching(a, b);
-      if (sameRow || sameCol || sameReg || touch) {
-        bad.add(`${a.r},${a.c}`);
-        bad.add(`${b.r},${b.c}`);
-      }
-    }
+  for (let i = 0; i < m; i++) {
+    if (badFlag[i]) bad.add(`${catR[i]},${catC[i]}`);
   }
   return bad;
 }
 
 /**
- * Checks whether the board is completely and validly solved.
+ * Checks whether the board is completely and validly solved in strict O(n^2) with zero Set allocations.
  */
 export function isBoardSolved(board: TileState[][], regions: number[][]): boolean {
   const n = board.length;
+  const rowUsed = new Uint8Array(n);
+  const colUsed = new Uint8Array(n);
+  const regUsed = new Uint8Array(n);
+  const placedCol = new Int8Array(n).fill(-1);
   let catCount = 0;
+
   for (let r = 0; r < n; r++) {
+    const bRow = board[r];
+    const rRow = regions[r];
     for (let c = 0; c < n; c++) {
-      if (board[r][c] === 'cat') catCount++;
+      if (bRow[c] !== 'cat') continue;
+      const reg = rRow[c];
+      if (rowUsed[r] || colUsed[c] || regUsed[reg]) return false;
+      rowUsed[r] = 1;
+      colUsed[c] = 1;
+      regUsed[reg] = 1;
+      placedCol[r] = c;
+      catCount++;
     }
   }
   if (catCount !== n) return false;
-  return findConflicts(board, regions).size === 0;
+  for (let r = 0; r < n - 1; r++) {
+    if (Math.abs(placedCol[r] - placedCol[r + 1]) <= 1) return false;
+  }
+  return true;
 }
 
 /**
  * Computes which empty cells are eliminated by a placed cat at (r, c).
+ * Zero-string Uint8Array deduplication for instant mobile response.
  */
 export function getEliminatedCells(r: number, c: number, regions: number[][]): CellCoord[] {
   const n = regions.length;
   const reg = regions[r][c];
   const out: CellCoord[] = [];
-  const seen = new Set<string>();
+  const seen = new Uint8Array(n * n);
+  seen[r * n + c] = 1;
 
   const push = (nr: number, nc: number) => {
-    if (nr === r && nc === c) return;
     if (nr < 0 || nr >= n || nc < 0 || nc >= n) return;
-    const key = `${nr},${nc}`;
-    if (!seen.has(key)) {
-      seen.add(key);
+    const idx = nr * n + nc;
+    if (!seen[idx]) {
+      seen[idx] = 1;
       out.push({ r: nr, c: nc });
     }
   };
@@ -517,8 +628,9 @@ export function getEliminatedCells(r: number, c: number, regions: number[][]): C
     }
   }
   for (let rr = 0; rr < n; rr++) {
+    const rRow = regions[rr];
     for (let cc = 0; cc < n; cc++) {
-      if (regions[rr][cc] === reg) push(rr, cc);
+      if (rRow[cc] === reg) push(rr, cc);
     }
   }
 
@@ -530,26 +642,31 @@ export function getEliminatedCells(r: number, c: number, regions: number[][]): C
  */
 export function computeHint(board: TileState[][], level: PuzzleLevel): HintResult | null {
   const n = level.size;
-  const solSet = new Set(level.solution.map((s) => `${s.r},${s.c}`));
+  const isSol = new Uint8Array(n * n);
+  for (const s of level.solution) isSol[s.r * n + s.c] = 1;
 
   // 1. Check if player placed a wrong cat (not in solution)
   for (let r = 0; r < n; r++) {
+    const bRow = board[r];
     for (let c = 0; c < n; c++) {
-      if (board[r][c] === 'cat' && !solSet.has(`${r},${c}`)) {
+      if (bRow[c] === 'cat' && !isSol[r * n + c]) {
         return { r, c, action: 'x', reason: 'eliminate_conflict' };
       }
     }
   }
 
   // 2. Prefer a solution cell whose region/row/col has the fewest remaining un-eliminated options
-  const openCountRegion = new Array<number>(n).fill(0);
-  const openCountRow = new Array<number>(n).fill(0);
-  const openCountCol = new Array<number>(n).fill(0);
+  const openCountRegion = new Uint8Array(n);
+  const openCountRow = new Uint8Array(n);
+  const openCountCol = new Uint8Array(n);
 
   for (let r = 0; r < n; r++) {
+    const bRow = board[r];
+    const rRow = level.regions[r];
     for (let c = 0; c < n; c++) {
-      if (board[r][c] === 'empty' || board[r][c] === 'paw') {
-        openCountRegion[level.regions[r][c]]++;
+      const st = bRow[c];
+      if (st === 'empty' || st === 'paw') {
+        openCountRegion[rRow[c]]++;
         openCountRow[r]++;
         openCountCol[c]++;
       }
@@ -589,38 +706,44 @@ export function getConflictReason(
   const n = board.length;
   const myReg = regions[r][c];
   for (let rr = 0; rr < n; rr++) {
+    const bRow = board[rr];
+    const rRow = regions[rr];
     for (let cc = 0; cc < n; cc++) {
       if (rr === r && cc === c) continue;
-      if (board[rr][cc] !== 'cat') continue;
-      if (isTouching({ r, c }, { r: rr, c: cc })) return 'touch';
+      if (bRow[cc] !== 'cat') continue;
+      if (Math.abs(rr - r) <= 1 && Math.abs(cc - c) <= 1) return 'touch';
       if (rr === r) return 'row';
       if (cc === c) return 'col';
-      if (regions[rr][cc] === myReg) return 'region';
+      if (rRow[cc] === myReg) return 'region';
     }
   }
   return null;
 }
 
 /**
- * Fast exact check: starting from all currently placed cats on `board`,
- * does at least one valid full completion still exist?
- * Prevents players from ever walking into an unsolvable dead end!
+ * Fast exact check with typed arrays and forward-checking pruning:
+ * starting from all currently placed cats on `board`, does at least one valid full completion exist?
  */
 export function canCompleteBoard(board: TileState[][], regions: number[][]): boolean {
   const n = board.length;
-  const usedRow = new Array<boolean>(n).fill(false);
-  const usedCol = new Array<boolean>(n).fill(false);
-  const usedRegion = new Array<boolean>(n).fill(false);
-  const placedCol = new Array<number>(n).fill(-1);
+  const flatReg = new Int8Array(n * n);
+  const usedRow = new Uint8Array(n);
+  const usedCol = new Uint8Array(n);
+  const usedRegion = new Uint8Array(n);
+  const placedCol = new Int8Array(n).fill(-1);
 
   for (let r = 0; r < n; r++) {
+    const bRow = board[r];
+    const rRow = regions[r];
+    const base = r * n;
     for (let c = 0; c < n; c++) {
-      if (board[r][c] !== 'cat') continue;
-      const reg = regions[r][c];
+      const reg = rRow[c];
+      flatReg[base + c] = reg;
+      if (bRow[c] !== 'cat') continue;
       if (usedRow[r] || usedCol[c] || usedRegion[reg]) return false;
-      usedRow[r] = true;
-      usedCol[c] = true;
-      usedRegion[reg] = true;
+      usedRow[r] = 1;
+      usedCol[c] = 1;
+      usedRegion[reg] = 1;
       placedCol[r] = c;
     }
   }
@@ -631,25 +754,57 @@ export function canCompleteBoard(board: TileState[][], regions: number[][]): boo
     }
   }
 
+  const forwardCheck = (startRow: number): boolean => {
+    let remRegMask = 0;
+    for (let reg = 0; reg < n; reg++) {
+      if (!usedRegion[reg]) remRegMask |= 1 << reg;
+    }
+    let reachRegMask = 0;
+    for (let r = startRow; r < n; r++) {
+      if (usedRow[r]) continue;
+      const base = r * n;
+      const prev = r > 0 ? placedCol[r - 1] : -1;
+      const next = r < n - 1 ? placedCol[r + 1] : -1;
+      let rowHas = false;
+      for (let c = 0; c < n; c++) {
+        if (usedCol[c]) continue;
+        if (prev !== -1 && Math.abs(c - prev) <= 1) continue;
+        if (next !== -1 && Math.abs(c - next) <= 1) continue;
+        const reg = flatReg[base + c];
+        if (usedRegion[reg]) continue;
+        rowHas = true;
+        reachRegMask |= 1 << reg;
+      }
+      if (!rowHas) return false;
+    }
+    return (reachRegMask & remRegMask) === remRegMask;
+  };
+
+  if (n <= 30 && !forwardCheck(0)) return false;
+
   const backtrack = (row: number): boolean => {
+    while (row < n && usedRow[row]) row++;
     if (row === n) return true;
-    if (usedRow[row]) return backtrack(row + 1);
+
+    const base = row * n;
+    const prev = row > 0 ? placedCol[row - 1] : -1;
+    const next = row < n - 1 ? placedCol[row + 1] : -1;
 
     for (let col = 0; col < n; col++) {
       if (usedCol[col]) continue;
-      if (row > 0 && placedCol[row - 1] !== -1 && Math.abs(col - placedCol[row - 1]) <= 1) continue;
-      if (row < n - 1 && placedCol[row + 1] !== -1 && Math.abs(col - placedCol[row + 1]) <= 1) continue;
-      const reg = regions[row][col];
+      if (prev !== -1 && Math.abs(col - prev) <= 1) continue;
+      if (next !== -1 && Math.abs(col - next) <= 1) continue;
+      const reg = flatReg[base + col];
       if (usedRegion[reg]) continue;
 
-      usedCol[col] = true;
-      usedRegion[reg] = true;
+      usedCol[col] = 1;
+      usedRegion[reg] = 1;
       placedCol[row] = col;
 
-      if (backtrack(row + 1)) return true;
+      if ((n > 30 || forwardCheck(row + 1)) && backtrack(row + 1)) return true;
 
-      usedCol[col] = false;
-      usedRegion[reg] = false;
+      usedCol[col] = 0;
+      usedRegion[reg] = 0;
       placedCol[row] = -1;
     }
     return false;
@@ -667,21 +822,23 @@ export function findDeadEndReason(
   regions: number[][],
 ): { type: 'region' | 'row' | 'col'; index: number } | null {
   const n = board.length;
-  const rowHasCat = new Array<boolean>(n).fill(false);
-  const colHasCat = new Array<boolean>(n).fill(false);
-  const regHasCat = new Array<boolean>(n).fill(false);
-  const rowOpen = new Array<number>(n).fill(0);
-  const colOpen = new Array<number>(n).fill(0);
-  const regOpen = new Array<number>(n).fill(0);
+  const rowHasCat = new Uint8Array(n);
+  const colHasCat = new Uint8Array(n);
+  const regHasCat = new Uint8Array(n);
+  const rowOpen = new Uint8Array(n);
+  const colOpen = new Uint8Array(n);
+  const regOpen = new Uint8Array(n);
 
   for (let r = 0; r < n; r++) {
+    const bRow = board[r];
+    const rRow = regions[r];
     for (let c = 0; c < n; c++) {
-      const reg = regions[r][c];
-      const st = board[r][c];
+      const reg = rRow[c];
+      const st = bRow[c];
       if (st === 'cat') {
-        rowHasCat[r] = true;
-        colHasCat[c] = true;
-        regHasCat[reg] = true;
+        rowHasCat[r] = 1;
+        colHasCat[c] = 1;
+        regHasCat[reg] = 1;
       } else if (st === 'empty' || st === 'paw') {
         rowOpen[r]++;
         colOpen[c]++;

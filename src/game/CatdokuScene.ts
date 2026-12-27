@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine } from './audio';
-import { buildCat, CatRig, updateCatRig } from './catBuilder';
+import { buildCat, CatRig, disposeSharedCatAssets, updateCatRig } from './catBuilder';
 import { haptics } from './haptics';
 import {
   canCompleteBoard,
@@ -25,6 +25,8 @@ import {
   applyTileVisualState,
   buildBoardTiles,
   buildCeramicTray,
+  createTileMaterialBank,
+  SharedTileMaterialBank,
   TileMeshEntry,
 } from './tileBuilder';
 import {
@@ -120,29 +122,50 @@ export class CatdokuScene {
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls;
   private textures: StudioTextureBundle;
+  private tileMatBank: SharedTileMaterialBank;
   private vfx: VfxSystem;
   private sound = new SoundEngine();
   private isSoftwareGl = false;
+  private isCompactScreen = false;
 
   private boardRoot = new THREE.Group();
   private trayGroup: THREE.Group | null = null;
+  private trayDispose: (() => void) | null = null;
   private tilesGroup: THREE.Group | null = null;
+  private tilesDispose: (() => void) | null = null;
   private catsGroup = new THREE.Group();
+  private deskBandGeo: THREE.PlaneGeometry | null = null;
+  private deskGeo: THREE.PlaneGeometry | null = null;
+  private deskMat: THREE.MeshStandardMaterial | null = null;
+  private deskRayMat: THREE.MeshBasicMaterial | null = null;
   private tileEntries: TileMeshEntry[][] = [];
+  private activeTiles = new Set<TileMeshEntry>();
   private hitMeshes: THREE.Mesh[] = [];
   private catRigs = new Map<string, CatRig>();
   private dyingCats: CatRig[] = [];
+  private conflictTileCount = 0;
+  private hasHintRing = false;
 
   private raycaster = new THREE.Raycaster();
   private pointerNDC = new THREE.Vector2();
+  private cachedRect: DOMRect | null = null;
   private lastHoverKey = '';
   private pointerDownPos = { x: 0, y: 0 };
   private pointerDownTime = 0;
   private longPressTimer: number | null = null;
   private longPressFired = false;
   private isHidden = false;
+  private loopRunning = false;
 
-  private clock = new THREE.Clock();
+  // Adaptive thermal-friendly frame pacing (60fps active / 30fps cozy idle / 0fps paused or hidden)
+  private lastPerfNow = 0;
+  private lastRenderTime = 0;
+  private lastShadowTime = 0;
+  private shadowDirty = true;
+  private activeUntil = 0;
+  private lastCamPos = new THREE.Vector3();
+  private lastCamTarget = new THREE.Vector3();
+
   private frameId = 0;
   private disposed = false;
   private elapsed = 0;
@@ -210,29 +233,37 @@ export class CatdokuScene {
 
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
+    this.isCompactScreen = width <= 900 || (typeof window !== 'undefined' && window.innerWidth <= 900);
 
+    // Avoid locking high-voltage GPU clocks on mobile/dual-GPU devices while keeping full HW acceleration
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
-      powerPreference: 'high-performance',
+      powerPreference: 'default',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.84;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    // Smart retina cap: super crisp ceramic look while cutting 44%–75% pixel shading work on DPR 3 phones!
+    const maxDpr = this.isCompactScreen ? 1.5 : 1.75;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Static-smart shadows: re-rasterize ONLY when board/cats actually move or load (0 idle shadow passes!)
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.domElement.style.touchAction = 'none';
     container.appendChild(this.renderer.domElement);
+    this.cachedRect = this.renderer.domElement.getBoundingClientRect();
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xeadfce);
-    // Keep fog well beyond portrait mobile camera distances so the board stays vivid & crisp!
     this.scene.fog = new THREE.Fog(0xeadfce, 32, 78);
 
-    // Mandatory RoomEnvironment IBL reflections for crisp ceramic clearcoat & glossy bead eyes
+    // RoomEnvironment IBL reflections for crisp ceramic satin sheen & glossy bead eyes (disposed right after bake!)
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const roomEnv = new RoomEnvironment();
+    this.scene.environment = pmrem.fromScene(roomEnv, 0.04).texture;
+    roomEnv.dispose();
     pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(36, width / height, 0.2, 95);
@@ -240,7 +271,7 @@ export class CatdokuScene {
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
-    this.controls.dampingFactor = 0.06;
+    this.controls.dampingFactor = 0.075;
     this.controls.enablePan = false;
     this.controls.minDistance = 4.8;
     this.controls.maxDistance = 36;
@@ -251,9 +282,14 @@ export class CatdokuScene {
     this.controls.target.copy(this.targetLookAt);
     this.controls.addEventListener('start', () => {
       this.transitionCam = false;
+      this.wakeUp(600);
+    });
+    this.controls.addEventListener('change', () => {
+      this.wakeUp(320);
     });
 
     this.textures = createStudioTextures(this.renderer);
+    this.tileMatBank = createTileMaterialBank(this.textures);
     this.vfx = new VfxSystem(this.textures);
 
     this.setupLighting();
@@ -266,67 +302,96 @@ export class CatdokuScene {
 
     this.loadLevel(this.progress.levelId, true);
     this.fitCameraToBoard(true);
+    this.lastCamPos.copy(this.camera.position);
+    this.lastCamTarget.copy(this.controls.target);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
 
     this.bindEvents();
-    this.clock.start();
+    this.wakeUp(1400);
+    this.startLoop();
+  }
+
+  private wakeUp(durationMs = 450): void {
+    const until = performance.now() + durationMs;
+    if (until > this.activeUntil) this.activeUntil = until;
+    if (!this.loopRunning && !this.paused && !this.isHidden && !this.disposed) {
+      this.startLoop();
+    }
+  }
+
+  private markTileActive(entry: TileMeshEntry): void {
+    entry.isActive = true;
+    this.activeTiles.add(entry);
+    this.wakeUp(350);
+  }
+
+  private startLoop(): void {
+    if (this.loopRunning || this.disposed || this.isHidden || this.paused) return;
+    this.loopRunning = true;
+    this.lastPerfNow = performance.now();
+    this.lastRenderTime = 0;
     this.tick();
+  }
+
+  private stopLoop(): void {
+    this.loopRunning = false;
+    cancelAnimationFrame(this.frameId);
+    window.clearTimeout(this.frameId);
   }
 
   private setupLighting(): void {
     // 1. Balanced cool-cream sky vs warm honey-oak bounce (prevents pastel washout!)
-    const hemi = new THREE.HemisphereLight(0xfff8ec, 0xb89064, 0.5);
+    const hemi = new THREE.HemisphereLight(0xfff8ec, 0xb89064, 0.54);
     this.scene.add(hemi);
 
-    // 2. Diagonal warm morning key sunlight casting sculpted soft shadows
-    const keyLight = new THREE.DirectionalLight(0xffe8bf, 1.08);
+    // 2. Diagonal warm morning key sunlight with tight-frustum 512x512 static-smart soft shadow map
+    // (Same crisp shadow texel density as 1024x1024 at 4x less shadow fillrate!)
+    const keyLight = new THREE.DirectionalLight(0xffe8bf, 1.12);
     keyLight.position.set(7.5, 12.2, 6.2);
     keyLight.castShadow = !this.isSoftwareGl;
-    keyLight.shadow.mapSize.width = 1024;
-    keyLight.shadow.mapSize.height = 1024;
+    keyLight.shadow.mapSize.width = 512;
+    keyLight.shadow.mapSize.height = 512;
     keyLight.shadow.camera.near = 2;
-    keyLight.shadow.camera.far = 30;
-    const d = 6.6;
+    keyLight.shadow.camera.far = 28;
+    const d = 5.4;
     keyLight.shadow.camera.left = -d;
     keyLight.shadow.camera.right = d;
     keyLight.shadow.camera.top = d;
     keyLight.shadow.camera.bottom = -d;
-    keyLight.shadow.bias = -0.0004;
-    keyLight.shadow.normalBias = 0.025;
-    keyLight.shadow.radius = 4;
+    keyLight.shadow.bias = -0.0006;
+    keyLight.shadow.normalBias = 0.03;
+    keyLight.shadow.radius = 2.5;
     this.scene.add(keyLight);
 
-    // 3. Soft cool fill from left to keep lavender/sky hues crisp
-    const fillLight = new THREE.DirectionalLight(0xe4edf8, 0.28);
-    fillLight.position.set(-7, 5.5, 4);
-    this.scene.add(fillLight);
-
-    // 4. Delicate warm rim light outlining every kitten's ears and glossy eyes
-    const rimLight = new THREE.DirectionalLight(0xfff4d6, 0.38);
-    rimLight.position.set(-3.5, 6.5, -7.5);
+    // 3. Delicate warm rim light outlining every kitten's ears and glossy eyes (RoomEnv supplies cool fill!)
+    const rimLight = new THREE.DirectionalLight(0xfff4d6, 0.42);
+    rimLight.position.set(-4.2, 6.5, -7.2);
     this.scene.add(rimLight);
   }
 
   private setupStudioDesk(): void {
-    // Warm sunlit oak tabletop extending into soft horizon fog
+    // Warm sunlit oak tabletop (skips full-screen bumpMap math while keeping rich wood grain!)
     const deskGeo = new THREE.PlaneGeometry(46, 46);
     deskGeo.rotateX(-Math.PI / 2);
     const deskMat = new THREE.MeshStandardMaterial({
       map: this.textures.woodAlbedo,
-      bumpMap: this.textures.woodBump,
-      bumpScale: 0.012,
-      roughness: 0.68,
+      roughness: 0.72,
       metalness: 0.0,
+      envMapIntensity: 0.65,
     });
     const desk = new THREE.Mesh(deskGeo, deskMat);
     desk.position.y = -0.44;
     desk.receiveShadow = true;
     this.scene.add(desk);
+    this.deskGeo = deskGeo;
+    this.deskMat = deskMat;
 
-    // Subtle sunlit diagonal window light bands projected on the desk for cozy morning atmosphere
+    // Shared geometry for subtle sunlit diagonal window light bands on the desk
+    const bandGeo = new THREE.PlaneGeometry(3.2, 22);
+    bandGeo.rotateX(-Math.PI / 2);
     const rayMat = new THREE.MeshBasicMaterial({
       color: 0xfff8e6,
       transparent: true,
@@ -334,12 +399,13 @@ export class CatdokuScene {
       depthWrite: false,
     });
     for (let i = 0; i < 3; i++) {
-      const band = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 22), rayMat);
-      band.rotation.x = -Math.PI / 2;
-      band.rotation.z = -0.48;
+      const band = new THREE.Mesh(bandGeo, rayMat);
+      band.rotation.y = -0.48;
       band.position.set(-5.5 + i * 5.2, -0.432, -1);
       this.scene.add(band);
     }
+    this.deskBandGeo = bandGeo;
+    this.deskRayMat = rayMat;
   }
 
   private cellToLocal(r: number, c: number): { x: number; z: number } {
@@ -355,9 +421,17 @@ export class CatdokuScene {
       this.boardRoot.remove(this.trayGroup);
       this.trayGroup = null;
     }
+    if (this.trayDispose) {
+      this.trayDispose();
+      this.trayDispose = null;
+    }
     if (this.tilesGroup) {
       this.boardRoot.remove(this.tilesGroup);
       this.tilesGroup = null;
+    }
+    if (this.tilesDispose) {
+      this.tilesDispose();
+      this.tilesDispose = null;
     }
     this.catRigs.forEach((rig) => this.catsGroup.remove(rig.root));
     this.catRigs.clear();
@@ -365,10 +439,15 @@ export class CatdokuScene {
     this.dyingCats = [];
     this.hitMeshes = [];
     this.tileEntries = [];
+    this.activeTiles.clear();
     this.pendingDominoX = [];
+    this.conflictTileCount = 0;
+    this.hasHintRing = false;
+    this.lastHoverKey = '';
     this.lastTutorialRingKey = '';
     this.onTutorialAnchor?.(0, 0, false);
     this.vfx.hidePawAura();
+    this.shadowDirty = true;
   }
 
   public loadLevel(levelId: number, animateEntrance = true, asDaily = false): void {
@@ -407,12 +486,21 @@ export class CatdokuScene {
     this.statusTimer = 0;
     this.victoryTimer = 0;
 
-    // Build ceramic tray & beveled pastel tiles
-    this.trayGroup = buildCeramicTray(n, this.tilePitch, this.tileSize, this.textures);
+    // Build ceramic tray & beveled pastel tiles (with explicit disposal hooks!)
+    const builtTray = buildCeramicTray(n, this.tilePitch, this.tileSize, this.textures);
+    this.trayGroup = builtTray.group;
+    this.trayDispose = builtTray.dispose;
     this.boardRoot.add(this.trayGroup);
 
-    const built = buildBoardTiles(this.level.regions, this.tilePitch, this.tileSize, this.textures);
+    const built = buildBoardTiles(
+      this.level.regions,
+      this.tilePitch,
+      this.tileSize,
+      this.textures,
+      this.tileMatBank,
+    );
     this.tilesGroup = built.group;
+    this.tilesDispose = built.dispose;
     this.tileEntries = built.tiles;
     this.hitMeshes = built.hitMeshes;
     this.topSurfaceY = built.topSurfaceY;
@@ -431,26 +519,28 @@ export class CatdokuScene {
         this.vfx.showPawAura(pos.x, this.topSurfaceY + 0.012, pos.z);
         pawAuraPlaced = true;
       }
-      // Also pre-carve soft X grooves cleanly if Auto-X is enabled on Level 1
+      // Also pre-carve soft X grooves cleanly if Auto-X is enabled
       if (this.progress.autoX) {
         const elims = getEliminatedCells(sc.r, sc.c, this.level.regions);
         for (const e of elims) {
           if (this.board[e.r][e.c] === 'empty') {
             this.board[e.r][e.c] = 'x';
             this.autoXOwned[e.r][e.c] = true;
-            applyTileVisualState(this.tileEntries[e.r][e.c], 'x', this.textures);
+            applyTileVisualState(this.tileEntries[e.r][e.c], 'x', this.textures, this.tileMatBank);
           }
         }
       }
     });
 
-    // Subtle inviting carved paw-print preview on Level 1's Peach open cell (just like the video!)
+    // Subtle inviting carved paw-print preview on Level 1's Peach open cell
     if (this.level.id === 1 && this.board[0][3] === 'empty') {
       this.board[0][3] = 'paw';
-      applyTileVisualState(this.tileEntries[0][3], 'paw', this.textures);
+      applyTileVisualState(this.tileEntries[0][3], 'paw', this.textures, this.tileMatBank);
     }
 
     this.refreshConflicts();
+    this.shadowDirty = true;
+    this.wakeUp(1400);
     this.fitCameraToBoard(false);
     this.emitSnapshot();
   }
@@ -525,12 +615,10 @@ export class CatdokuScene {
     const regId = this.level.regions[r][c];
     const pal = REGION_PALETTE[regId % REGION_PALETTE.length];
     const pos = this.cellToLocal(r, c);
-    // Subtle organic yaw so the cats look playfully alive instead of stiffly robotic
     const yawOffset = ((r * 7 + c * 13) % 5 - 2) * 0.085;
     const rig = buildCat(pal.catArchetype, Math.random() * 10, yawOffset);
     rig.isStarter = isStarter;
 
-    // Scale gently for different board sizes
     const scaleFactor = this.tileSize / 0.94;
     rig.root.scale.setScalar(scaleFactor * 1.06);
     rig.root.position.set(pos.x, this.topSurfaceY, pos.z);
@@ -546,6 +634,8 @@ export class CatdokuScene {
     const key = `${r},${c}`;
     this.catsGroup.add(rig.root);
     this.catRigs.set(key, rig);
+    this.shadowDirty = true;
+    this.wakeUp(900);
     return rig;
   }
 
@@ -557,26 +647,31 @@ export class CatdokuScene {
     rig.removed = true;
     rig.removeT = 0;
     this.dyingCats.push(rig);
+    this.shadowDirty = true;
+    this.wakeUp(400);
   }
 
   private recomputeAutoX(recordChanges?: HistoryMove['cells'], fillMissing = false): void {
     if (!this.progress.autoX) return;
     const n = this.level.size;
-    const covered = Array.from({ length: n }, () => new Array<boolean>(n).fill(false));
+    const covered = new Uint8Array(n * n);
 
     for (let r = 0; r < n; r++) {
       for (let c = 0; c < n; c++) {
         if (this.board[r][c] === 'cat') {
           const elims = getEliminatedCells(r, c, this.level.regions);
-          for (const e of elims) covered[e.r][e.c] = true;
+          for (let i = 0; i < elims.length; i++) {
+            const e = elims[i];
+            covered[e.r * n + e.c] = 1;
+          }
         }
       }
     }
 
     for (let r = 0; r < n; r++) {
       for (let c = 0; c < n; c++) {
-        // Clear auto-X marks that are no longer eliminated by any cat
-        if (this.board[r][c] === 'x' && this.autoXOwned[r][c] && !covered[r][c]) {
+        const isCov = covered[r * n + c] === 1;
+        if (this.board[r][c] === 'x' && this.autoXOwned[r][c] && !isCov) {
           if (recordChanges) {
             recordChanges.push({
               r,
@@ -589,17 +684,21 @@ export class CatdokuScene {
           }
           this.board[r][c] = 'empty';
           this.autoXOwned[r][c] = false;
-          applyTileVisualState(this.tileEntries[r][c], 'empty', this.textures);
-          this.tileEntries[r][c].popEnergy = 0.6;
+          const entry = this.tileEntries[r][c];
+          applyTileVisualState(entry, 'empty', this.textures, this.tileMatBank);
+          entry.popEnergy = 0.6;
+          this.markTileActive(entry);
         } else if (
           fillMissing &&
-          covered[r][c] &&
+          isCov &&
           (this.board[r][c] === 'empty' || this.board[r][c] === 'paw')
         ) {
           this.board[r][c] = 'x';
           this.autoXOwned[r][c] = true;
-          applyTileVisualState(this.tileEntries[r][c], 'x', this.textures);
-          this.tileEntries[r][c].popEnergy = 0.55;
+          const entry = this.tileEntries[r][c];
+          applyTileVisualState(entry, 'x', this.textures, this.tileMatBank);
+          entry.popEnergy = 0.55;
+          this.markTileActive(entry);
         }
       }
     }
@@ -621,15 +720,14 @@ export class CatdokuScene {
   private refreshConflicts(): number {
     const bad = findConflicts(this.board, this.level.regions);
     const n = this.level.size;
+    let count = 0;
     for (let r = 0; r < n; r++) {
       for (let c = 0; c < n; c++) {
         const key = `${r},${c}`;
         const hasConflict = bad.has(key);
         const entry = this.tileEntries[r][c];
         entry.conflictRing.visible = hasConflict;
-        if (hasConflict) {
-          (entry.conflictRing.material as THREE.MeshBasicMaterial).opacity = 0.78;
-        }
+        if (hasConflict) count++;
         const rig = this.catRigs.get(key);
         if (rig) {
           if (hasConflict && !rig.isConflict) {
@@ -639,6 +737,7 @@ export class CatdokuScene {
         }
       }
     }
+    this.conflictTileCount = count;
     return bad.size;
   }
 
@@ -670,8 +769,11 @@ export class CatdokuScene {
     const entry = this.tileEntries[r][c];
     const current = this.board[r][c];
     entry.targetPress = -0.075;
-    setTimeout(() => {
+    this.markTileActive(entry);
+    window.setTimeout(() => {
+      if (this.disposed || this.tileEntries[r]?.[c] !== entry) return;
       entry.targetPress = 0;
+      this.markTileActive(entry);
     }, 110);
 
     // Clear hint highlight when player acts on the cell
@@ -703,7 +805,7 @@ export class CatdokuScene {
         this.board[r][c] = 'empty';
         this.autoXOwned[r][c] = false;
         this.removeCatAt(r, c);
-        applyTileVisualState(entry, 'empty', this.textures);
+        applyTileVisualState(entry, 'empty', this.textures, this.tileMatBank);
         this.recomputeAutoX(changes);
         this.sound.playRemove();
       } else {
@@ -718,8 +820,9 @@ export class CatdokuScene {
         });
         this.board[r][c] = next;
         this.autoXOwned[r][c] = false;
-        applyTileVisualState(entry, next, this.textures);
+        applyTileVisualState(entry, next, this.textures, this.tileMatBank);
         entry.popEnergy = 1;
+        this.markTileActive(entry);
         if (next === 'empty') {
           this.sound.playRemove();
         } else {
@@ -733,18 +836,17 @@ export class CatdokuScene {
     } else {
       // Cat placement mode!
       if (current === 'cat') {
-        // Lift the cat back up cleanly
         changes.push({ r, c, prev: 'cat', next: 'empty', prevAutoX: false, nextAutoX: false });
         this.board[r][c] = 'empty';
         this.autoXOwned[r][c] = false;
         this.removeCatAt(r, c);
-        applyTileVisualState(entry, 'empty', this.textures);
+        applyTileVisualState(entry, 'empty', this.textures, this.tileMatBank);
         this.recomputeAutoX(changes);
         this.sound.playRemove();
         haptics.light();
       } else if (current === 'x') {
-        // Prevent spamming cats onto blocked X tiles — clearly teach the rule!
         entry.popEnergy = 0.85;
+        this.markTileActive(entry);
         this.sound.playConflict();
         haptics.warning();
         this.setStatus(
@@ -819,6 +921,7 @@ export class CatdokuScene {
               for (let cc = 0; cc < this.level.size; cc++) {
                 if (this.level.regions[rr][cc] === dead.index) {
                   this.tileEntries[rr][cc].popEnergy = 0.85;
+                  this.markTileActive(this.tileEntries[rr][cc]);
                 }
               }
             }
@@ -851,6 +954,7 @@ export class CatdokuScene {
               const label = REGION_PALETTE[forcedReg % REGION_PALETTE.length].labelId;
               const p = this.cellToLocal(forcedCell.r, forcedCell.c);
               this.tileEntries[forcedCell.r][forcedCell.c].popEnergy = 1;
+              this.markTileActive(this.tileEntries[forcedCell.r][forcedCell.c]);
               this.vfx.spawnRipple(p.x, this.topSurfaceY, p.z, 0.35, 1.8, 0.8);
               this.setStatus(`Kurang tepat (-1 ❤️) · Cek warna ${label} dulu!`, 'warn', 4.2);
             } else {
@@ -879,7 +983,7 @@ export class CatdokuScene {
         });
         this.board[r][c] = 'cat';
         this.autoXOwned[r][c] = false;
-        applyTileVisualState(entry, 'empty', this.textures);
+        applyTileVisualState(entry, 'empty', this.textures, this.tileMatBank);
         this.spawnCatAt(r, c, false, true);
         haptics.drop();
 
@@ -1001,6 +1105,7 @@ export class CatdokuScene {
     this.hintResult = null;
     this.hintMessage = null;
     this.hintTimer = 0;
+    this.hasHintRing = Boolean(this.lastTutorialRingKey);
   }
 
   // --- Public UI Controls ---
@@ -1060,7 +1165,15 @@ export class CatdokuScene {
   }
 
   public setPaused(paused: boolean): void {
+    if (this.paused === paused) return;
     this.paused = paused;
+    if (paused) {
+      // Zero GPU/CPU usage while reading Cara Main or browsing Menu!
+      this.stopLoop();
+    } else {
+      this.wakeUp(350);
+      this.startLoop();
+    }
   }
 
   public startDailyChallenge(): void {
@@ -1101,7 +1214,12 @@ export class CatdokuScene {
       } else if (cur !== 'cat' && prev === 'cat') {
         this.spawnCatAt(r, c, this.starterSet.has(`${r},${c}`), false);
       }
-      applyTileVisualState(this.tileEntries[r][c], prev === 'cat' ? 'empty' : prev, this.textures);
+      applyTileVisualState(
+        this.tileEntries[r][c],
+        prev === 'cat' ? 'empty' : prev,
+        this.textures,
+        this.tileMatBank,
+      );
     }
 
     this.sound.playRemove();
@@ -1114,16 +1232,14 @@ export class CatdokuScene {
     this.sound.unlock();
     if (this.solved || this.lost) return;
 
-    // If user clicks hint again on the already highlighted cell, gently auto-apply it!
     if (this.hintResult) {
       const { r, c, action } = this.hintResult;
       this.clearHint();
       if (action === 'cat') {
-        // Clear any blocking X mark so hint auto-placement never gets rejected!
         if (this.board[r][c] === 'x') {
           this.board[r][c] = 'empty';
           this.autoXOwned[r][c] = false;
-          applyTileVisualState(this.tileEntries[r][c], 'empty', this.textures);
+          applyTileVisualState(this.tileEntries[r][c], 'empty', this.textures, this.tileMatBank);
         }
         this.mode = 'cat';
         this.handleTileTap(r, c, false);
@@ -1135,11 +1251,15 @@ export class CatdokuScene {
 
     const hint = computeHint(this.board, this.level);
     if (!hint) return;
-    // If a manual X accidentally hid the true solution cell, uncover it immediately!
     if (hint.action === 'cat' && this.board[hint.r][hint.c] === 'x') {
       this.board[hint.r][hint.c] = 'empty';
       this.autoXOwned[hint.r][hint.c] = false;
-      applyTileVisualState(this.tileEntries[hint.r][hint.c], 'empty', this.textures);
+      applyTileVisualState(
+        this.tileEntries[hint.r][hint.c],
+        'empty',
+        this.textures,
+        this.tileMatBank,
+      );
     }
     this.hintResult = hint;
     this.hintMessage = HINT_LABELS[hint.reason];
@@ -1147,10 +1267,12 @@ export class CatdokuScene {
 
     const entry = this.tileEntries[hint.r][hint.c];
     entry.hintRing.visible = true;
+    this.hasHintRing = true;
     const pos = this.cellToLocal(hint.r, hint.c);
     this.vfx.spawnRipple(pos.x, this.topSurfaceY, pos.z, 0.35, 1.85, 0.8);
     this.vfx.spawnCelebrationBurst(pos.x, this.topSurfaceY, pos.z, 0, 7);
     this.sound.playHint();
+    this.wakeUp(900);
     this.emitSnapshot();
   }
 
@@ -1228,9 +1350,10 @@ export class CatdokuScene {
   // --- Events ---
 
   private updatePointerNDC(clientX: number, clientY: number): void {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-    this.pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    const rect = this.cachedRect ?? this.renderer.domElement.getBoundingClientRect();
+    this.cachedRect = rect;
+    this.pointerNDC.x = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    this.pointerNDC.y = -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
   }
 
   private pickTile(clientX: number, clientY: number): CellCoord | null {
@@ -1250,6 +1373,7 @@ export class CatdokuScene {
   }
 
   private onPointerDown = (e: PointerEvent): void => {
+    this.wakeUp(600);
     this.pointerDownPos = { x: e.clientX, y: e.clientY };
     this.pointerDownTime = performance.now();
     this.longPressFired = false;
@@ -1278,7 +1402,6 @@ export class CatdokuScene {
     }
     const dist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
     const dt = performance.now() - this.pointerDownTime;
-    // Generous mobile thumb tap zone (<= 11px drag, <= 520ms)
     if (dist > 11 || dt > 520) return;
 
     const picked = this.pickTile(e.clientX, e.clientY);
@@ -1292,7 +1415,8 @@ export class CatdokuScene {
       const dragDist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
       if (dragDist > 10) this.clearLongPress();
     }
-    if (this.isSoftwareGl) return;
+    // Skip hover raycasting on touch devices (saves 64-box intersection math on every finger swipe!)
+    if (this.isSoftwareGl || e.pointerType === 'touch') return;
     const picked = this.pickTile(e.clientX, e.clientY);
     const newKey = picked ? `${picked.r},${picked.c}` : '';
     if (newKey === this.lastHoverKey) return;
@@ -1300,11 +1424,16 @@ export class CatdokuScene {
     if (this.lastHoverKey) {
       const [pr, pc] = this.lastHoverKey.split(',').map(Number);
       const prev = this.tileEntries[pr]?.[pc];
-      if (prev) prev.hoverGlow = 0;
+      if (prev) {
+        prev.hoverGlow = 0;
+        this.markTileActive(prev);
+      }
     }
     this.lastHoverKey = newKey;
     if (picked) {
-      this.tileEntries[picked.r][picked.c].hoverGlow = 1;
+      const next = this.tileEntries[picked.r][picked.c];
+      next.hoverGlow = 1;
+      this.markTileActive(next);
       this.renderer.domElement.style.cursor = 'pointer';
     } else {
       this.renderer.domElement.style.cursor = 'grab';
@@ -1318,12 +1447,11 @@ export class CatdokuScene {
   private onVisibilityChange = (): void => {
     if (document.hidden) {
       this.isHidden = true;
-      cancelAnimationFrame(this.frameId);
-      window.clearTimeout(this.frameId);
+      this.stopLoop();
     } else if (this.isHidden && !this.disposed) {
       this.isHidden = false;
-      this.clock.getDelta(); // reset delta spike cleanly
-      this.tick();
+      this.wakeUp(400);
+      this.startLoop();
     }
   };
 
@@ -1331,21 +1459,26 @@ export class CatdokuScene {
     if (this.disposed) return;
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
+    this.isCompactScreen = w <= 900 || window.innerWidth <= 900;
+    const maxDpr = this.isCompactScreen ? 1.5 : 1.75;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr));
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.cachedRect = this.renderer.domElement.getBoundingClientRect();
     this.fitCameraToBoard(false);
+    this.wakeUp(500);
   };
 
   private onContextLost = (e: Event): void => {
     e.preventDefault();
-    cancelAnimationFrame(this.frameId);
-    window.clearTimeout(this.frameId);
+    this.stopLoop();
   };
 
   private onContextRestored = (): void => {
-    this.clock.start();
-    this.tick();
+    this.shadowDirty = true;
+    this.wakeUp(600);
+    this.startLoop();
   };
 
   private onPointerCancel = (): void => {
@@ -1355,14 +1488,14 @@ export class CatdokuScene {
 
   private bindEvents(): void {
     const dom = this.renderer.domElement;
-    dom.addEventListener('pointerdown', this.onPointerDown);
-    dom.addEventListener('pointerup', this.onPointerUp);
-    dom.addEventListener('pointercancel', this.onPointerCancel);
-    dom.addEventListener('pointermove', this.onPointerMove);
+    dom.addEventListener('pointerdown', this.onPointerDown, { passive: true });
+    dom.addEventListener('pointerup', this.onPointerUp, { passive: true });
+    dom.addEventListener('pointercancel', this.onPointerCancel, { passive: true });
+    dom.addEventListener('pointermove', this.onPointerMove, { passive: true });
     dom.addEventListener('contextmenu', this.onContextMenu);
     dom.addEventListener('webglcontextlost', this.onContextLost);
     dom.addEventListener('webglcontextrestored', this.onContextRestored);
-    window.addEventListener('resize', this.onResize);
+    window.addEventListener('resize', this.onResize, { passive: true });
     document.addEventListener('visibilitychange', this.onVisibilityChange);
   }
 
@@ -1391,10 +1524,38 @@ export class CatdokuScene {
   }
 
   private tick = (): void => {
-    if (this.disposed) return;
+    if (this.disposed || this.isHidden || this.paused) {
+      this.loopRunning = false;
+      return;
+    }
 
-    const dt = Math.min(0.05, this.clock.getDelta() || 0.016);
+    const now = performance.now();
+    // Adaptive thermal frame pacing:
+    // - Active play / drags / drops / particles -> silky 60 FPS cap (halves heat on 120Hz phones!)
+    // - Calm thinking / cozy living breathing -> cool 30 FPS (halves battery & GPU thermals!)
+    const isEnergeticWindow =
+      now < this.activeUntil ||
+      this.transitionCam ||
+      this.pendingDominoX.length > 0 ||
+      this.activeTiles.size > 0 ||
+      this.pendingBadCat !== null ||
+      this.dyingCats.length > 0 ||
+      this.solved;
+    const minFrameMs = isEnergeticWindow ? 15.5 : 32; // ~60fps active vs ~30fps cozy idle
+
+    if (this.lastRenderTime > 0 && now - this.lastRenderTime < minFrameMs) {
+      if (!this.isSoftwareGl) {
+        this.frameId = requestAnimationFrame(this.tick);
+      }
+      return;
+    }
+
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastPerfNow) / 1000));
+    this.lastPerfNow = now;
+    this.lastRenderTime = now;
     this.elapsed += dt;
+
+    let needHighFps = isEnergeticWindow;
 
     // 1. Smooth camera framing transition
     if (this.transitionCam) {
@@ -1410,9 +1571,18 @@ export class CatdokuScene {
     }
     this.controls.update();
 
-    // 2. Gentle living board float (subtle dreamy toy-box levitation breathing)
+    const camMoved =
+      this.camera.position.distanceToSquared(this.lastCamPos) > 0.000004 ||
+      this.controls.target.distanceToSquared(this.lastCamTarget) > 0.000004;
+    if (camMoved) {
+      this.lastCamPos.copy(this.camera.position);
+      this.lastCamTarget.copy(this.controls.target);
+      needHighFps = true;
+    }
+
+    // 2. Gentle living board float (subtle dreamy toy-box levitation)
     if (!this.reduceMotion) {
-      this.boardRoot.position.y = Math.sin(this.elapsed * 0.9) * 0.03;
+      this.boardRoot.position.y = Math.sin(this.elapsed * 0.9) * 0.028;
     }
 
     // 3. Process domino auto-X carving animations
@@ -1423,38 +1593,60 @@ export class CatdokuScene {
         this.pendingDominoX.splice(i, 1);
         const entry = this.tileEntries[item.r]?.[item.c];
         if (entry && this.board[item.r][item.c] === 'x') {
-          applyTileVisualState(entry, 'x', this.textures);
+          applyTileVisualState(entry, 'x', this.textures, this.tileMatBank);
           entry.popEnergy = 1;
+          this.markTileActive(entry);
           this.sound.playMarkX(true);
         }
       }
     }
 
-    // 4. Animate tactile keycap tiles (press, hover bounce, conflict ring, hint aura)
-    const n = this.level.size;
-    for (let r = 0; r < n; r++) {
-      for (let c = 0; c < n; c++) {
-        const e = this.tileEntries[r][c];
+    // 4. O(active) tactile tile animation loop (0 iterations during calm idle!)
+    if (this.activeTiles.size > 0) {
+      this.activeTiles.forEach((e) => {
         e.pressOffset = THREE.MathUtils.damp(e.pressOffset, e.targetPress, 18, dt);
         let bounceY = 0;
         if (e.popEnergy > 0.001) {
           e.popEnergy = Math.max(0, e.popEnergy - dt * 5.0);
           bounceY = Math.sin(e.popEnergy * Math.PI) * 0.06;
         }
-        const hoverLift = e.hoverGlow > 0.01 ? 0.025 : 0;
+        const hoverLift = e.hoverGlow > 0.01 ? 0.028 : 0;
         e.group.position.y = e.baseY + e.pressOffset + bounceY + hoverLift;
-        e.sideMat.emissive.setHex(e.hoverGlow > 0.01 ? 0x261e16 : 0x000000);
 
-        if (e.conflictRing.visible) {
-          const mat = e.conflictRing.material as THREE.MeshBasicMaterial;
-          mat.opacity = 0.45 + Math.sin(this.elapsed * 6.5) * 0.25;
+        if (
+          Math.abs(e.pressOffset - e.targetPress) < 0.001 &&
+          e.popEnergy <= 0.001 &&
+          e.targetPress === 0
+        ) {
+          e.pressOffset = 0;
+          e.popEnergy = 0;
+          e.group.position.y = e.baseY + hoverLift;
+          e.isActive = false;
+          this.activeTiles.delete(e);
         }
-        if (e.hintRing.visible) {
-          e.hintRing.rotation.z = this.elapsed * 0.7;
-          const pulse = 0.94 + Math.sin(this.elapsed * 5.0) * 0.1;
-          e.hintRing.scale.setScalar(pulse);
-          (e.hintRing.material as THREE.MeshBasicMaterial).opacity =
-            0.72 + Math.sin(this.elapsed * 5.0) * 0.22;
+      });
+    }
+
+    // Single shared material opacity pulse (1 write per frame instead of 64!)
+    if (this.conflictTileCount > 0) {
+      this.tileMatBank.conflictRingMat.opacity = 0.45 + Math.sin(this.elapsed * 6.5) * 0.25;
+    }
+    if (this.hasHintRing) {
+      const pulse = 0.94 + Math.sin(this.elapsed * 5.0) * 0.1;
+      this.tileMatBank.hintRingMat.opacity = 0.72 + Math.sin(this.elapsed * 5.0) * 0.22;
+      if (this.hintResult) {
+        const he = this.tileEntries[this.hintResult.r]?.[this.hintResult.c];
+        if (he && he.hintRing.visible) {
+          he.hintRing.rotation.z = this.elapsed * 0.7;
+          he.hintRing.scale.setScalar(pulse);
+        }
+      }
+      if (this.lastTutorialRingKey) {
+        const [tr, tc] = this.lastTutorialRingKey.split(',').map(Number);
+        const te = this.tileEntries[tr]?.[tc];
+        if (te && te.hintRing.visible) {
+          te.hintRing.rotation.z = this.elapsed * 0.7;
+          te.hintRing.scale.setScalar(pulse);
         }
       }
     }
@@ -1517,15 +1709,27 @@ export class CatdokuScene {
     }
 
     // 5. Animate all cute 3D cats (breathing, blinking, ear twitch, wagging tail, drops!)
+    let anyCatEnergetic = false;
     this.catRigs.forEach((rig) => {
-      updateCatRig(rig, dt, this.elapsed, this.solved);
+      if (updateCatRig(rig, dt, this.elapsed, this.solved)) {
+        anyCatEnergetic = true;
+      }
     });
     for (let i = this.dyingCats.length - 1; i >= 0; i--) {
       const rig = this.dyingCats[i];
+      anyCatEnergetic = true;
       updateCatRig(rig, dt, this.elapsed, false);
       if (rig.removeT >= 1) {
         this.catsGroup.remove(rig.root);
         this.dyingCats.splice(i, 1);
+        this.shadowDirty = true;
+      }
+    }
+    if (anyCatEnergetic) {
+      needHighFps = true;
+      // Update shadows during real displacement (throttled to ~25Hz for cool thermals!)
+      if (now - this.lastShadowTime > 40) {
+        this.shadowDirty = true;
       }
     }
 
@@ -1540,8 +1744,14 @@ export class CatdokuScene {
       }
     }
 
-    // 7. Update all VFX (ripples, ribbons, hearts, sparkles, dust motes, paw aura)
-    this.vfx.update(dt, this.elapsed);
+    // 7. Update pooled VFX (ripples, ribbons, hearts, sparkles, dust motes, paw aura)
+    if (this.vfx.update(dt, this.elapsed)) {
+      needHighFps = true;
+    }
+
+    if (needHighFps && now > this.activeUntil) {
+      this.activeUntil = now + 80;
+    }
 
     // 8. Track Level 1 interactive pointing-finger tutorial target in screen space
     const tut = this.getTutorialTarget();
@@ -1559,6 +1769,7 @@ export class CatdokuScene {
         const nextEntry = this.tileEntries[tut.cell.r]?.[tut.cell.c];
         if (nextEntry) nextEntry.hintRing.visible = true;
       }
+      this.hasHintRing = Boolean(newTutKey || this.hintResult);
     }
 
     if (tut.cell && this.onTutorialAnchor) {
@@ -1567,8 +1778,8 @@ export class CatdokuScene {
       this.boardRoot.updateWorldMatrix(true, false);
       this.boardRoot.localToWorld(this._tutLocal);
       this._tutLocal.project(this.camera);
-      const w = Math.max(1, this.container.clientWidth);
-      const h = Math.max(1, this.container.clientHeight);
+      const w = Math.max(1, this.cachedRect?.width ?? this.container.clientWidth);
+      const h = Math.max(1, this.cachedRect?.height ?? this.container.clientHeight);
       const px = (this._tutLocal.x * 0.5 + 0.5) * w;
       const py = (-this._tutLocal.y * 0.5 + 0.5) * h;
       const inView =
@@ -1583,6 +1794,13 @@ export class CatdokuScene {
       this.onTutorialAnchor(0, 0, false);
     }
 
+    // Trigger shadow map re-raster ONLY when dirty (0 shadow passes while player is thinking!)
+    if (!this.isSoftwareGl && this.shadowDirty) {
+      this.renderer.shadowMap.needsUpdate = true;
+      this.shadowDirty = false;
+      this.lastShadowTime = now;
+    }
+
     this.renderer.render(this.scene, this.camera);
 
     if (this.isSoftwareGl) {
@@ -1595,8 +1813,7 @@ export class CatdokuScene {
   public dispose(): void {
     this.disposed = true;
     this.clearLongPress();
-    cancelAnimationFrame(this.frameId);
-    window.clearTimeout(this.frameId);
+    this.stopLoop();
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this.onPointerDown);
     dom.removeEventListener('pointerup', this.onPointerUp);
@@ -1607,10 +1824,21 @@ export class CatdokuScene {
     dom.removeEventListener('webglcontextrestored', this.onContextRestored);
     window.removeEventListener('resize', this.onResize);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    this.clearBoardMeshes();
+    this.deskGeo?.dispose();
+    this.deskMat?.dispose();
+    this.deskBandGeo?.dispose();
+    this.deskRayMat?.dispose();
+    this.tileMatBank.dispose();
+    disposeSharedCatAssets();
     this.controls.dispose();
     this.vfx.dispose();
     this.textures.dispose();
     this.sound.dispose();
+    if (this.scene.environment) {
+      this.scene.environment.dispose();
+      this.scene.environment = null;
+    }
     this.renderer.dispose();
     if (dom.parentNode) dom.parentNode.removeChild(dom);
   }
