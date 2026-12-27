@@ -1,0 +1,6 @@
+{
+  "name": "Mochi Cats 3D",
+  "description": "A cozy minimalist 3D ceramic cat territory logic puzzle game with tactile tiles, adorable animated cats, and sunlit studio visuals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

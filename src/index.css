@@ -1,0 +1,144 @@
+@import "tailwindcss";
+
+:root {
+  --font-display: "Fredoka", "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-body: "Plus Jakarta Sans", system-ui, sans-serif;
+  --surface-ivory: rgba(255, 251, 245, 0.9);
+  --surface-ivory-hover: rgba(255, 253, 249, 0.97);
+  --border-ceramic: rgba(168, 146, 124, 0.28);
+  --ink-cocoa: #594A3E;
+  --ink-muted: #8E7D6F;
+  --shadow-ceramic: 0 10px 26px rgba(132, 108, 84, 0.14), 0 2px 6px rgba(132, 108, 84, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --shadow-button: 0 6px 14px rgba(132, 108, 84, 0.14), 0 1px 3px rgba(132, 108, 84, 0.08), inset 0 1.5px 0 rgba(255, 255, 255, 0.95);
+  --shadow-button-active: 0 2px 6px rgba(132, 108, 84, 0.12), inset 0 1px 2px rgba(132, 108, 84, 0.1);
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100dvh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  font-family: var(--font-body);
+  color: var(--ink-cocoa);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.safe-top {
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.ceramic-surface {
+  background: var(--surface-ivory);
+  border: 1.5px solid var(--border-ceramic);
+  box-shadow: var(--shadow-ceramic);
+}
+
+.ceramic-btn {
+  background: var(--surface-ivory);
+  border: 1.5px solid var(--border-ceramic);
+  box-shadow: var(--shadow-button);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease, color 140ms ease;
+}
+
+.ceramic-btn:hover:not(:disabled) {
+  background: var(--surface-ivory-hover);
+  transform: translateY(-1px);
+}
+
+.ceramic-btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.96);
+  box-shadow: var(--shadow-button-active);
+}
+
+.ceramic-btn:focus-visible {
+  outline: 2px solid #D99B66;
+  outline-offset: 2px;
+}
+
+.ceramic-btn-active {
+  background: #6B5748;
+  border-color: #5C493B;
+  color: #FFFBF4;
+  box-shadow: 0 6px 14px rgba(89, 74, 62, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.ceramic-btn-active:hover:not(:disabled) {
+  background: #5E4B3E;
+}
+
+@keyframes finger-tap {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  42% {
+    transform: translate3d(-4px, -7px, 0) scale(0.92);
+  }
+  58% {
+    transform: translate3d(-2px, -3px, 0) scale(0.96);
+  }
+}
+
+@keyframes tap-ripple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.55);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1.65);
+    opacity: 0;
+  }
+}
+
+@keyframes tap-ripple-delayed {
+  0%, 30% {
+    transform: translate(-50%, -50%) scale(0.5);
+    opacity: 0;
+  }
+  38% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1.45);
+    opacity: 0;
+  }
+}
+
+.tutorial-finger-bob {
+  animation: finger-tap 1.15s cubic-bezier(0.36, 0.07, 0.19, 0.97) infinite;
+}
+
+.tutorial-ripple {
+  animation: tap-ripple 1.4s ease-out infinite;
+}
+
+.tutorial-ripple-2 {
+  animation: tap-ripple-delayed 1.4s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ceramic-btn,
+  .hud-transition {
+    transition-duration: 0.01ms !important;
+  }
+  .tutorial-finger-bob,
+  .tutorial-ripple,
+  .tutorial-ripple-2 {
+    animation: none !important;
+  }
+}
